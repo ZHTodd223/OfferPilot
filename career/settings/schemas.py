@@ -98,6 +98,18 @@ class DatabaseSave(DatabaseCandidate):
     acknowledge_no_migration: bool = False
 
 
+class ProxyCandidate(_Strict):
+    enabled: bool = False
+    http_proxy: str = Field(default="", max_length=2048)
+    https_proxy: str = Field(default="", max_length=2048)
+    no_proxy: str = Field(default="", max_length=4096)
+    clear_secret: bool = False
+
+
+class ProxySave(ProxyCandidate):
+    expected_revision: int = Field(ge=0)
+
+
 __all__ = [
     "AiCandidate",
     "AiSave",
@@ -114,4 +126,6 @@ __all__ = [
     "MemorySave",
     "DatabaseCandidate",
     "DatabaseSave",
+    "ProxyCandidate",
+    "ProxySave",
 ]

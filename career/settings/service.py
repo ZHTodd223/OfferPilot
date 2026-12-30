@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import threading
 from typing import Any, Callable
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from pydantic import SecretStr
@@ -43,6 +44,8 @@ from career.settings.schemas import (
     MemorySave,
     OfferDaoCandidate,
     OfferDaoSave,
+    ProxyCandidate,
+    ProxySave,
 )
 from career.settings.store import (
     SettingsFileError,
@@ -56,9 +59,10 @@ from config import ROOT
 
 log = logging.getLogger("careerflow")
 
-GROUPS = ("ai", "mail", "offerdao", "jobradar", "embedding", "memory", "database")
+GROUPS = ("ai", "mail", "offerdao", "jobradar", "embedding", "memory", "database", "proxy")
 _MAIL_UNSET = object()
 CHROMA_DIRECTORY = ROOT / ".runtime" / "chroma"
+PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy")
 
 
 def _secret_text(value: object) -> str:
@@ -116,6 +120,57 @@ def _validate_chat_complete(values: dict[str, Any]) -> None:
         raise SettingsValidationError("AI 模型需要同时填写 API Base URL、API Key 与模型名称。")
 
 
+def _validate_proxy_url(value: str, label: str) -> str:
+    """只接受无空白、带主机名的 http/https 代理地址；端口必须合法。"""
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if any(char.isspace() or ord(char) < 0x20 for char in cleaned):
+        raise SettingsValidationError(f"{label}不能包含空白或控制字符。")
+    try:
+        parsed = urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        raise SettingsValidationError(f"{label}的端口不合法。") from None
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise SettingsValidationError(f"{label}必须是带主机名的 http:// 或 https:// 地址。")
+    if port is not None and not 1 <= port <= 65535:
+        raise SettingsValidationError(f"{label}的端口必须在 1–65535 之间。")
+    return cleaned
+
+
+def _validate_no_proxy(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        return ""
+    if any(char.isspace() or ord(char) < 0x20 for char in cleaned):
+        raise SettingsValidationError("绕过代理的主机列表不能包含空白或控制字符，请用英文逗号分隔。")
+    return cleaned
+
+
+def _public_proxy_endpoint(value: str) -> str:
+    """仅展示不含凭据的代理端点；代理 URL 中的用户名/密码绝不回显。"""
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return ""
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if not host:
+        return ""
+    port = None
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    authority = f"{host}:{port}" if port else host
+    return f"{parsed.scheme.lower()}://{authority}"
+
+
 class SettingsService:
     """设置读取/保存/检测服务；所有敏感值只在进程内与 0600 本地文件中保存。"""
 
@@ -157,6 +212,10 @@ class SettingsService:
         self._verifications: dict[str, dict[str, Any]] = {}
         self._apply_failures: set[str] = set()
         self._started_at = utc_now_iso()
+        # 记录服务启动前的代理环境变量，关闭页面代理时恢复原值而不是清空外部配置。
+        self._proxy_env_baseline = {key: os.environ.get(key) for key in PROXY_ENV_KEYS}
+        if getattr(self._settings, "careerflow_proxy_enabled", False):
+            self._apply_proxy_environment(self._proxy_values_from_settings())
 
     # ---- 读取与运行时快照 ------------------------------------------------
 
@@ -181,6 +240,15 @@ class SettingsService:
             return self._mail_factory()
         except Exception:
             return None
+
+    def _proxy_values_from_settings(self) -> dict[str, Any]:
+        s = self._settings
+        return {
+            "enabled": bool(getattr(s, "careerflow_proxy_enabled", False)),
+            "http_proxy": str(getattr(s, "careerflow_proxy_http", "") or ""),
+            "https_proxy": str(getattr(s, "careerflow_proxy_https", "") or ""),
+            "no_proxy": str(getattr(s, "careerflow_proxy_no_proxy", "") or ""),
+        }
 
     def _runtime_values(self, *, mail_settings: Any = _MAIL_UNSET) -> dict[str, dict[str, Any]]:
         s = self._settings
@@ -233,6 +301,7 @@ class SettingsService:
                 "user": str(getattr(s, "careerflow_mysql_user", "") or ""),
                 "password": _secret_text(getattr(s, "careerflow_mysql_password", SecretStr(""))),
             },
+            "proxy": self._proxy_values_from_settings(),
         }
 
     def _effective_saved(self, payload: dict[str, Any], runtime: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -304,6 +373,18 @@ class SettingsService:
                 "database": values.get("database", ""),
                 "user": values.get("user", ""),
                 "password_configured": bool(values.get("password")),
+            }
+        if group == "proxy":
+            http_proxy = str(values.get("http_proxy", "") or "")
+            https_proxy = str(values.get("https_proxy", "") or "")
+            return {
+                "configured": bool(values.get("enabled") and (http_proxy or https_proxy)),
+                "enabled": bool(values.get("enabled", False)),
+                "http_proxy_configured": bool(http_proxy),
+                "https_proxy_configured": bool(https_proxy),
+                "http_proxy_endpoint": _public_proxy_endpoint(http_proxy),
+                "https_proxy_endpoint": _public_proxy_endpoint(https_proxy),
+                "no_proxy": str(values.get("no_proxy", "") or ""),
             }
         return {}
 
@@ -676,6 +757,49 @@ class SettingsService:
             "password": password,
         }
 
+    def _proxy_candidate(self, payload: dict[str, Any], runtime: dict[str, dict[str, Any]], candidate: ProxyCandidate) -> dict[str, Any]:
+        saved = self._effective_saved(payload, runtime)["proxy"]
+        http_proxy, _ = self._resolve_secret(
+            candidate.http_proxy, candidate.clear_secret, str(saved.get("http_proxy", ""))
+        )
+        https_proxy, _ = self._resolve_secret(
+            candidate.https_proxy, candidate.clear_secret, str(saved.get("https_proxy", ""))
+        )
+        values = {
+            "enabled": candidate.enabled,
+            "http_proxy": _validate_proxy_url(http_proxy, "HTTP 代理地址"),
+            "https_proxy": _validate_proxy_url(https_proxy, "HTTPS 代理地址"),
+            "no_proxy": _validate_no_proxy(candidate.no_proxy),
+        }
+        if values["enabled"] and not (values["http_proxy"] or values["https_proxy"]):
+            raise SettingsValidationError("启用代理时请至少填写 HTTP 或 HTTPS 代理地址。")
+        return values
+
+    def _apply_proxy_environment(self, values: dict[str, Any]) -> None:
+        """把已保存的代理配置热更新到当前进程的代理环境变量。"""
+        enabled = bool(values.get("enabled", False))
+        effective = {
+            "HTTP_PROXY": str(values.get("http_proxy", "") or "") if enabled else "",
+            "HTTPS_PROXY": str(values.get("https_proxy", "") or "") if enabled else "",
+            "NO_PROXY": str(values.get("no_proxy", "") or "") if enabled else "",
+        }
+        for key in PROXY_ENV_KEYS:
+            upper = key.upper()
+            if upper not in effective:
+                continue
+            baseline = self._proxy_env_baseline.get(key)
+            if not enabled:
+                if baseline is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = baseline
+            elif effective[upper]:
+                os.environ[key] = effective[upper]
+            elif baseline is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = baseline
+
     @staticmethod
     def _mail_identity_key(host: str, username: str) -> str:
         normalized_host = (host or "").strip().lower()
@@ -792,6 +916,32 @@ class SettingsService:
             self._notify("offerdao")
             message = "OfferDao API Key 已保存并生效，后续岗位查询使用新 Key。" if values["api_key"] else "OfferDao API Key 已清除，岗位查询不会发送请求。"
             return self._save_response("offerdao", message)
+
+    def save_proxy(self, request: ProxySave) -> dict[str, Any]:
+        with self._lock:
+            with settings_file_lock(self._store_path):
+                payload = self._load_strict()
+                self._require_revision(payload, request.expected_revision)
+                runtime = self._runtime_values()
+                values = self._proxy_candidate(payload, runtime, request)
+                self._write_values(payload, "proxy", values)
+            self._settings.careerflow_proxy_enabled = values["enabled"]
+            self._settings.careerflow_proxy_http = values["http_proxy"]
+            self._settings.careerflow_proxy_https = values["https_proxy"]
+            self._settings.careerflow_proxy_no_proxy = values["no_proxy"]
+            try:
+                self._apply_proxy_environment(values)
+                self._apply_failures.discard("proxy")
+            except Exception as exc:
+                self._apply_failures.add("proxy")
+                log.warning("settings proxy apply failed: %s", type(exc).__name__)
+            message = (
+                "代理配置已保存并立即生效；后续出站请求使用新代理。"
+                if values["enabled"] else "代理配置已保存并停用；出站请求已恢复原代理环境。"
+            )
+            if "proxy" in self._apply_failures:
+                message = "代理配置已保存，但运行环境更新失败；请重启后端后生效。"
+            return self._save_response("proxy", message)
 
     def start_jobradar_schedule(self) -> None:
         with self._lock:

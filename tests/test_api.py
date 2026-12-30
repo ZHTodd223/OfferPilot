@@ -317,6 +317,7 @@ class ApiDocsAndHealthTests(ApiTestBase):
             "/api/settings/database": {"put"},
             "/api/settings/database/test": {"post"},
             "/api/settings/database/schema": {"post"},
+            "/api/settings/proxy": {"put"},
         }
         actual = {
             path: {method for method in operations if method != "parameters"}

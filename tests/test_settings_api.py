@@ -351,6 +351,34 @@ class SettingsApiTests(unittest.TestCase):
         self.assertNotIn("sk-xxx", response.text)
         self.assertEqual(response.json()["detail"]["code"], "settings_invalid")
 
+    def test_proxy_api_hot_apply_validation_and_redaction(self):
+        url = "/api/settings/proxy"
+        body = {"expected_revision": 0, "enabled": True, "http_proxy": "http://127.0.0.1:7890", "https_proxy": "http://127.0.0.1:7890"}
+        with patch.dict(os.environ, {}, clear=False):
+            self.assertEqual(self.client.put(url, json=body).status_code, 403)
+            for invalid in (
+                {"enabled": True, "http_proxy": "", "https_proxy": ""},
+                {"http_proxy": "ftp://127.0.0.1:7890"},
+                {"no_proxy": "127.0.0.1 localhost"},
+                {"extra_field": "x"},
+            ):
+                with self.subTest(invalid=invalid):
+                    self.assertEqual(self.client.put(url, headers=HEADERS, json=body | invalid).status_code, 422)
+            secret_body = body | {"http_proxy": "http://proxy-user:proxy-secret-api@127.0.0.1:7890"}
+            response = self.client.put(url, headers=HEADERS, json=secret_body)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertNotIn("proxy-secret-api", response.text)
+            self.assertNotIn("proxy-user", response.text)
+            self.assertEqual(os.environ["HTTP_PROXY"], secret_body["http_proxy"])
+            self.assertEqual(os.environ["HTTPS_PROXY"], "http://127.0.0.1:7890")
+            overview = response.json()["overview"]
+            self.assertTrue(overview["proxy"]["runtime"]["configured"])
+            self.assertEqual(overview["pending_restart"], [])
+            self.assertEqual(self.client.post("/api/settings/jobradar/update", headers=HEADERS, json={"expected_revision": 0}).status_code, 409)
+            off = self.client.put(url, headers=HEADERS, json={"expected_revision": 1, "enabled": False})
+            self.assertEqual(off.status_code, 200, off.text)
+            self.assertNotIn("HTTP_PROXY", os.environ)
+            self.assertNotIn("HTTPS_PROXY", os.environ)
 
 
 if __name__ == "__main__":

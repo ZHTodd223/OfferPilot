@@ -57,6 +57,11 @@ class Settings(BaseSettings):
     # 可信宿主令牌：仅受信任的本地宿主进程用它调用 /trusted-resume、/trusted-jobs。
     # 留空时两个接口一律拒绝（403），普通浏览器请求不能注入已确认简历或岗位快照。
     careerflow_host_token: SecretStr = SecretStr("")
+    # 出站 HTTP 代理（设置页可开启并热更新到当前进程的环境变量）。
+    careerflow_proxy_enabled: bool = False
+    careerflow_proxy_http: str = ""
+    careerflow_proxy_https: str = ""
+    careerflow_proxy_no_proxy: str = ""
 
     @classmethod
     def settings_customise_sources(
