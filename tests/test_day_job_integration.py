@@ -1,18 +1,14 @@
 """AI-C 联调测试：真实调用 AI-A 的 availability 与 AI-B 的 link_probe。
 
 只替换 HTTP 传输与必要的外部服务（岗位数据源、匹配器包装、解释服务替身），
-不替换 A/B 模块。A、B 尚未合并到当前分支时整类跳过；合并后必须去掉替身
-重新运行本文件，不能把替身当作联调通过。
+不替换 A/B 模块。真实调用 availability.assess_jobs 与 link_probe.probe_jobs；
+A/B 缺失时测试直接失败，不使用 skip 掩盖集成失败。
 
 固定 today=2026-12-30，共同验收样例 J1~J7。所有网址都是合成示例域名，
 严禁把示例网址当成已实测网站。
 """
-import importlib.util
-import io
 import os
 import unittest
-import urllib.error
-import urllib.request
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
@@ -28,8 +24,10 @@ from career.agent_tools.job_tools import (
     make_match_jobs_tool,
     make_search_jobs_tool,
 )
-from career.agent_tools.models import ToolStatus
+from career.agent_tools.models import ToolReason, ToolStatus
 from career.agent_tools.session_state import ToolSessionStore
+from career.jobs import availability, link_probe
+from career.jobs.exploration_models import job_snapshot_hash
 from career.jobs.models import (
     Job,
     JobSearchResult,
@@ -53,15 +51,11 @@ from career.schemas import (
     Skill,
 )
 
-DAY_JOB_MODULES_AVAILABLE = (
-    importlib.util.find_spec("career.jobs.availability") is not None
-    and importlib.util.find_spec("career.jobs.link_probe") is not None
-)
-
 TODAY = date(2026, 12, 30)
 CONFIRMED_AT = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
 SESSION_ID = "synthetic-day-job-integration"
 ALLOWED_HOST = "radar.example.invalid"
+ALLOWED_HOSTS = ("radar.example.invalid", "radar2.example.invalid", "radar3.example.invalid")
 OFFERPILOT_JOB_HOSTS = "OFFERPILOT_JOB_HOSTS"
 
 
@@ -169,33 +163,6 @@ class StubExplanation:
         )
 
 
-class FakeUrlopenResponse:
-    def __init__(self, url: str, status: int, body: str):
-        self.url = url
-        self.status = status
-        self.code = status
-        self.headers = {"Content-Type": "text/html; charset=utf-8"}
-        self._body = body.encode("utf-8")
-
-    def read(self, *args):
-        return self._body
-
-    def getcode(self):
-        return self.status
-
-    def geturl(self):
-        return self.url
-
-    def info(self):
-        return self.headers
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        return False
-
-
 # 合成页面：只用于触发 B 的明确停招 / 空壳判定，不代表真实网站结构。
 CLOSED_PAGE = (
     "<html><body>"
@@ -203,6 +170,12 @@ CLOSED_PAGE = (
     "<div class='job-status'>该职位已停止招聘，已下架</div>"
     "<section class='recommend'>推荐职位 <a href='/apply'>立即投递</a></section>"
     "</body></html>"
+)
+OPEN_PAGE = (
+    "<html><body><main class='job-detail'>"
+    "<h1>后端开发实习生</h1>"
+    "<p>岗位职责：参与合成业务系统开发。</p>"
+    "</main></body></html>"
 )
 EMPTY_SHELL_PAGE = "<html><body></body></html>"
 
@@ -213,23 +186,25 @@ def resolve_http_response(url: str) -> tuple[int, str]:
         return 200, CLOSED_PAGE
     if path == "/J4":
         return 404, "Not Found"
+    if path == "/J410":
+        return 410, "Gone"
     if path == "/J7":
         return 200, EMPTY_SHELL_PAGE
+    if path.startswith("/open/"):
+        return 200, OPEN_PAGE
     raise AssertionError(f"未预期的 HTTP 请求，拒绝发真实网络请求：{url}")
 
 
 @contextmanager
 def fake_http_transport(requests_log: list[str], *, error: Exception | None = None):
-    """只替换 HTTP 传输层：拦截 httpx 与 urllib，记录请求 URL。"""
+    """只替换 HTTP 传输层：优先使用 B 的 _build_transport + httpx.MockTransport。"""
 
-    def get_response(url: str) -> tuple[int, str]:
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
         requests_log.append(url)
         if error is not None:
             raise error
-        return resolve_http_response(url)
-
-    def fake_send(self, request, *args, **kwargs):
-        status, body = get_response(str(request.url))
+        status, body = resolve_http_response(url)
         return httpx.Response(
             status_code=status,
             headers={"content-type": "text/html; charset=utf-8"},
@@ -237,30 +212,16 @@ def fake_http_transport(requests_log: list[str], *, error: Exception | None = No
             request=request,
         )
 
-    def fake_urlopen(url, *args, **kwargs):
-        target = getattr(url, "full_url", str(url))
-        status, body = get_response(target)
-        if status >= 400:
-            raise urllib.error.HTTPError(
-                target, status, "Not Found", {"Content-Type": "text/html"}, io.BytesIO(body.encode("utf-8"))
-            )
-        return FakeUrlopenResponse(target, status, body)
-
-    with patch.object(httpx.Client, "send", fake_send), patch.object(
-        urllib.request, "urlopen", fake_urlopen
-    ):
+    transport = httpx.MockTransport(handler)
+    with patch.object(link_probe, "_build_transport", return_value=transport):
         with patch.dict(
             os.environ,
-            {OFFERPILOT_JOB_HOSTS: ALLOWED_HOST},
+            {OFFERPILOT_JOB_HOSTS: ",".join(ALLOWED_HOSTS)},
             clear=False,
         ):
             yield
 
 
-@unittest.skipUnless(
-    DAY_JOB_MODULES_AVAILABLE,
-    "AI-A/AI-B 模块尚未交付：联调测试骨架先跳过，合并后必须真实运行",
-)
 class DayJobIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.store = ToolSessionStore()
@@ -294,6 +255,7 @@ class DayJobIntegrationTests(unittest.TestCase):
         return result, requests_log
 
     def test_common_demo_local_five_online_four_with_real_a_and_b(self):
+        originals = {job.identity: job.model_copy(deep=True) for job in self.jobs}
         # search_jobs 即使 online 模式也不发网络请求，保留原顺序与会话登记。
         search_result, search_requests = self.search_jobs(env="online")
         self.assertEqual(search_result["status"], ToolStatus.OK.value)
@@ -320,6 +282,7 @@ class DayJobIntegrationTests(unittest.TestCase):
         self.assertEqual(off_result["status"], ToolStatus.OK.value)
         self.assertEqual(len(matching.calls[-1]), 7)
         self.assertEqual(requests_log, [])
+        self.assertNotIn("skipped_count", off_result["data"])
 
         # local：5 条进入匹配器，J1/J2 被排除，不联网。
         requests_log = []
@@ -397,10 +360,27 @@ class DayJobIntegrationTests(unittest.TestCase):
         self.assertIn("缺少来源链接", j5["summary"])
         self.assertNotIn("/J5", " ".join(requests_log))
 
+        # OfferDao 同帖多个岗位保持身份独立，均保留且不合并。
+        self.assertEqual(
+            {item["identity"] for item in data["skipped_jobs"]},
+            {"job_radar:J1", "job_radar:J2", "job_radar:J3"},
+        )
+        self.assertIn("offerdao:88#0", kept)
+        self.assertIn("offerdao:88#1", kept)
+
+        # 原始 Job 对象、会话岗位快照不受检测影响（无收藏/投递写入）。
+        for job in self.jobs:
+            stored = self.state.job(job.identity)
+            self.assertEqual(stored, originals[job.identity])
+            self.assertEqual(
+                job_snapshot_hash(stored), job_snapshot_hash(originals[job.identity])
+            )
+            self.assertEqual(job.model_dump(), originals[job.identity].model_dump())
+
     def test_http_transport_failure_falls_back_to_local_and_marks_unverified(self):
         search_result, _ = self.search_jobs(env="online")
         self.assertEqual(search_result["status"], ToolStatus.OK.value)
-        identities = [job.identity for job in self.jobs]
+        identities = [item["identity"] for item in search_result["data"]["jobs"]]
 
         matching = RecordingMatching()
         match_tool = make_match_jobs_tool(
@@ -417,8 +397,102 @@ class DayJobIntegrationTests(unittest.TestCase):
         # 网络失败只降级为本地判断：J1/J2 仍被排除，其余 5 条保留。
         self.assertEqual(result["data"]["matched_count"], 5)
         self.assertEqual(result["data"]["skipped_count"], 2)
+        self.assertEqual(
+            {item["identity"] for item in result["data"]["skipped_jobs"]},
+            {"job_radar:J1", "job_radar:J2"},
+        )
         self.assertGreater(len(requests_log), 0)
         self.assertIn("未核实", result["summary"])
+
+    def test_410_marked_suspect_and_kept(self):
+        job = make_job(
+            source_job_id="J410", source_url=f"https://{ALLOWED_HOST}/J410"
+        )
+        self.state.remember_jobs([job])
+        requests_log: list[str] = []
+        matching = RecordingMatching()
+        match_tool = make_match_jobs_tool(
+            matching, store=self.store, as_of=lambda: TODAY
+        )
+        with patch.dict(os.environ, {JOB_CHECK_ENV: "online"}, clear=False):
+            with fake_http_transport(requests_log):
+                assessed = availability.assess_jobs([job], today=TODAY, online=True)
+                result = self.invoke(
+                    match_tool, {"job_identities": [job.identity]}
+                )
+        self.assertEqual(
+            assessed[job.identity],
+            {"state": "suspect", "link": "broken", "reason": "http_410"},
+        )
+        self.assertEqual(result["status"], ToolStatus.OK.value)
+        self.assertEqual(result["data"]["skipped_count"], 0)
+        self.assertEqual(result["data"]["matched_count"], 1)
+        self.assertEqual(matching.calls[-1], [job.identity])
+
+    def test_more_than_six_candidates_not_misjudged(self):
+        jobs = [
+            make_job(
+                source_job_id=f"more-{index}",
+                source_url=f"https://{ALLOWED_HOSTS[index % len(ALLOWED_HOSTS)]}/open/{index}",
+            )
+            for index in range(8)
+        ]
+        identities = [job.identity for job in jobs]
+        self.state.remember_jobs(jobs)
+        requests_log: list[str] = []
+        matching = RecordingMatching()
+        match_tool = make_match_jobs_tool(
+            matching, store=self.store, as_of=lambda: TODAY
+        )
+        with patch.dict(os.environ, {JOB_CHECK_ENV: "online"}, clear=False):
+            with fake_http_transport(requests_log):
+                assessed = availability.assess_jobs(jobs, today=TODAY, online=True)
+                result = self.invoke(
+                    match_tool, {"job_identities": identities}
+                )
+        # 超出 6 条探测上限的岗位保持本地未核实结论，不能被误判为关闭/过期。
+        for job in jobs[6:]:
+            entry = assessed[job.identity]
+            self.assertEqual(entry["state"], "unknown")
+            self.assertNotIn(entry["state"], ("closed", "expired"))
+        self.assertEqual(assessed[jobs[6].identity]["reason"], "unverified")
+        self.assertEqual(result["status"], ToolStatus.OK.value)
+        self.assertEqual(result["data"]["matched_count"], 8)
+        self.assertEqual(result["data"]["skipped_count"], 0)
+        self.assertEqual(
+            [item["identity"] for item in result["data"]["matches"]], identities
+        )
+        self.assertEqual(matching.calls[-1], identities)
+
+    def test_unauthorized_preserves_original_protection(self):
+        search_result, _ = self.search_jobs(env="local")
+        identities = [item["identity"] for item in search_result["data"]["jobs"]]
+        self.state.revoke_consent()
+        matching = RecordingMatching()
+        match_tool = make_match_jobs_tool(
+            matching, store=self.store, as_of=lambda: TODAY
+        )
+        explanation = StubExplanation()
+        explain_tool = make_explain_job_match_tool(
+            explanation, store=self.store, as_of=lambda: TODAY
+        )
+        requests_log: list[str] = []
+        with patch.dict(os.environ, {JOB_CHECK_ENV: "online"}, clear=False):
+            with fake_http_transport(requests_log):
+                denied_match = self.invoke(
+                    match_tool, {"job_identities": identities}
+                )
+                denied_explain = self.invoke(
+                    explain_tool, {"job_identity": "job_radar:J3"}
+                )
+        for denied in (denied_match, denied_explain):
+            self.assertEqual(denied["status"], ToolStatus.DENIED.value)
+            self.assertEqual(
+                denied["data"]["reason"], ToolReason.CONSENT_REQUIRED.value
+            )
+        self.assertEqual(matching.calls, [])
+        self.assertEqual(explanation.calls, [])
+        self.assertEqual(requests_log, [])
 
 
 if __name__ == "__main__":

@@ -340,10 +340,14 @@ class SearchJobsDayCheckTests(ToolTestBase):
     def test_dependency_unavailable_keeps_results_and_marks_unverified(self):
         tool = self.make_tool()
         with missing_availability(env="local"):
-            result = self.invoke(tool, {})
+            with self.assertLogs(
+                "career.agent_tools.job_tools", level="WARNING"
+            ) as captured:
+                result = self.invoke(tool, {})
         self.assertEqual(result["status"], ToolStatus.OK.value)
         self.assertEqual(result["data"]["job_count"], 3)
         self.assertIn("本次未核实", result["summary"])
+        self.assertIn("job_check_dependency_unavailable", " ".join(captured.output))
         self.assertEqual(
             [item["identity"] for item in result["data"]["jobs"]],
             ["job_radar:J1", "job_radar:J2", "offerdao:88#0"],

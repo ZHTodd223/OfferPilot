@@ -38,6 +38,8 @@ from career.jobs.models import Job
 MAX_BATCH = 6
 MAX_GLOBAL_CONCURRENCY = 3
 MAX_PER_HOST = 1
+# 进程内同时存活的探测线程上限：连续多批调用或超时线程尚未退出时不再无界累积。
+_WORKER_SLOTS = threading.BoundedSemaphore(MAX_GLOBAL_CONCURRENCY)
 MAX_HTML_BYTES = 512 * 1024
 ALLOWED_HOSTS_ENV = "OFFERPILOT_JOB_HOSTS"
 _HTML_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
@@ -266,14 +268,21 @@ def _decode_html(body: bytes, charset: str | None) -> str:
     return body.decode(encoding, errors="replace")
 
 
-def _fetch_once(url: str, timeout_s: float) -> _FetchOutcome:
+def _fetch_once(
+    url: str, timeout_s: float, *, deadline: float | None = None
+) -> _FetchOutcome:
     """只发一次 GET；不重试、不跟随重定向、不读取整页到无界内存。"""
+    if deadline is None:
+        deadline = time.monotonic() + max(timeout_s, 0.001)
     thread = threading.current_thread()
     had_flag = hasattr(thread, _PROBE_THREAD_FLAG)
     setattr(thread, _PROBE_THREAD_FLAG, True)
     try:
+        if time.monotonic() >= deadline:
+            return _FetchOutcome("error")
         transport = _build_transport()
-        timeout = httpx.Timeout(timeout=max(timeout_s, 0.001))
+        remaining = max(deadline - time.monotonic(), 0.001)
+        timeout = httpx.Timeout(timeout=min(max(timeout_s, 0.001), remaining))
         limits = httpx.Limits(max_connections=1, max_keepalive_connections=0)
         headers = {
             "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
@@ -305,7 +314,10 @@ def _fetch_once(url: str, timeout_s: float) -> _FetchOutcome:
                 chunks: list[bytes] = []
                 total = 0
                 try:
-                    for chunk in response.iter_bytes(chunk_size=65536):
+                    for chunk in response.iter_bytes():
+                        # 慢速分块响应也受整体预算约束，超时后尽快释放线程与连接。
+                        if time.monotonic() >= deadline:
+                            return _FetchOutcome("error")
                         total += len(chunk)
                         if total > MAX_HTML_BYTES:
                             raise _BodyTooLarge()
@@ -955,12 +967,16 @@ class _Task:
     targets: list[_Target] = field(default_factory=list)
 
 
-def _worker(task_id: int, task: _Task, timeout_s: float, done: queue.Queue) -> None:
+def _worker(task_id: int, task: _Task, deadline: float, done: queue.Queue) -> None:
     try:
-        outcome = _fetch_once(task.url, timeout_s)
-    except Exception:
-        outcome = _FetchOutcome("error")
-    done.put((task_id, outcome))
+        timeout_s = max(deadline - time.monotonic(), 0.001)
+        try:
+            outcome = _fetch_once(task.url, timeout_s, deadline=deadline)
+        except Exception:
+            outcome = _FetchOutcome("error")
+        done.put((task_id, outcome))
+    finally:
+        _WORKER_SLOTS.release()
 
 
 def _run_batch(
@@ -987,6 +1003,8 @@ def _run_batch(
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            if not _WORKER_SLOTS.acquire(blocking=False):
+                break
             pending.remove(task)
             task_id = next_id
             next_id += 1
@@ -994,14 +1012,29 @@ def _run_batch(
             active_hosts.add(task.host)
             thread = threading.Thread(
                 target=_worker,
-                args=(task_id, task, remaining, done),
+                args=(task_id, task, deadline, done),
                 name=f"job-probe-{task_id}",
                 daemon=True,
             )
-            thread.start()
+            try:
+                thread.start()
+            except Exception:
+                running.pop(task_id, None)
+                active_hosts.discard(task.host)
+                _WORKER_SLOTS.release()
+                for target in task.targets:
+                    results[target.identity] = _probe_error()
+                continue
             started = True
         if not running:
-            break
+            if not pending:
+                break
+            # 本批没有在跑的线程，但全局探测槽位可能被其他批次占用：等到预算耗尽或槽位释放。
+            wait = min(0.005, max(0.0, deadline - time.monotonic()))
+            if wait <= 0:
+                break
+            time.sleep(wait)
+            continue
         timeout = max(0.0, deadline - time.monotonic())
         try:
             task_id, outcome = done.get(timeout=timeout)

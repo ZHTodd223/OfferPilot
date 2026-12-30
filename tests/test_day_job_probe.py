@@ -562,6 +562,105 @@ class TestStatusAndTransportResults(ProbeTestBase):
         )
         self.assertEqual(len(requests), 1)
 
+    def test_chunked_slow_stream_stops_near_deadline(self) -> None:
+        job = make_job(
+            source_job_id="drip", url=f"https://{HOST}/jobs/drip"
+        )
+
+        class SlowStream(httpx.SyncByteStream):
+            def __iter__(self):
+                for _ in range(20):
+                    time.sleep(0.1)
+                    yield b"<p>chunk</p>"
+
+        before = {
+            thread.ident
+            for thread in threading.enumerate()
+            if thread.name.startswith("job-probe-")
+        }
+        results, requests = self.run_probe(
+            [job],
+            lambda request: httpx.Response(
+                200,
+                headers={"content-type": "text/html; charset=utf-8"},
+                stream=SlowStream(),
+            ),
+            budget_s=0.15,
+        )
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(results[job.identity]["state"], "unknown")
+        self.assertIn(results[job.identity]["reason"], {"probe_error", "skipped"})
+        # 超时后分块读取应尽快退出，而不是陪慢响应把全部数据读完。
+        stop_deadline = time.monotonic() + 0.6
+        alive = []
+        while time.monotonic() < stop_deadline:
+            alive = [
+                thread
+                for thread in threading.enumerate()
+                if thread.name.startswith("job-probe-")
+                and thread.ident not in before
+            ]
+            if not alive:
+                break
+            time.sleep(0.02)
+        self.assertEqual(alive, [], "探测线程在预算结束后仍长期占用资源")
+
+    def test_repeated_batches_do_not_accumulate_beyond_global_cap(self) -> None:
+        hosts = (HOST, HOST2, HOST3)
+        jobs = [
+            make_job(
+                source_job_id=f"repeat-{index}",
+                url=f"https://{hosts[index]}/jobs/repeat/{index}",
+            )
+            for index in range(3)
+        ]
+        lock = threading.Lock()
+        active = {"now": 0, "max": 0}
+
+        def slow_handler(request: httpx.Request) -> httpx.Response:
+            with lock:
+                active["now"] += 1
+                active["max"] = max(active["max"], active["now"])
+            try:
+                time.sleep(0.5)
+                return html_response(html_page("<div></div>"))
+            finally:
+                with lock:
+                    active["now"] -= 1
+
+        started = time.monotonic()
+        _, first_requests = self.run_probe(jobs, slow_handler, budget_s=0.2)
+        second_results, second_requests = self.run_probe(
+            jobs, slow_handler, budget_s=0.1
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(len(first_requests), 3)
+        self.assertLess(elapsed, 0.45)
+        self.assertLessEqual(active["max"], link_probe.MAX_GLOBAL_CONCURRENCY)
+        self.assertEqual(second_requests, [])
+        for job in jobs:
+            with self.subTest(identity=job.identity):
+                self.assertEqual(second_results[job.identity]["state"], "unknown")
+                self.assertEqual(second_results[job.identity]["reason"], "skipped")
+        cleanup_deadline = time.monotonic() + 1.0
+        while time.monotonic() < cleanup_deadline and active["now"] > 0:
+            time.sleep(0.02)
+        self.assertEqual(active["now"], 0)
+        third_results, third_requests = self.run_probe(
+            jobs,
+            lambda request: html_response(html_page("<div></div>")),
+            budget_s=0.5,
+        )
+        self.assertEqual(len(third_requests), 3)
+        self.assertTrue(all(r["state"] == "unknown" for r in third_results.values()))
+
+    def test_log_filter_does_not_hide_other_threads(self) -> None:
+        with self.assertLogs("httpx", level="INFO") as captured:
+            logging.getLogger("httpx").info("business-log-visible")
+        self.assertTrue(
+            any("business-log-visible" in line for line in captured.output)
+        )
+
     def test_slow_response_respects_batch_budget(self) -> None:
         jobs = [
             make_job(

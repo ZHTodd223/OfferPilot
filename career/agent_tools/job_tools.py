@@ -14,6 +14,7 @@
    这种参数。
 """
 import importlib
+import logging
 import os
 from datetime import date
 from typing import Callable
@@ -432,6 +433,9 @@ def job_check_mode() -> str:
     return JOB_CHECK_DEFAULT
 
 
+logger = logging.getLogger(__name__)
+
+
 def _assess_job_availability(
     jobs: list[Job], *, day: date, online: bool
 ) -> dict[str, dict] | None:
@@ -439,9 +443,14 @@ def _assess_job_availability(
     try:
         availability = importlib.import_module("career.jobs.availability")
         result = availability.assess_jobs(jobs, today=day, online=online)
-    except Exception:
+    except Exception as error:
+        # 记录依赖故障类别（不记录异常文本或网页内容），避免延迟导入失败被静默吞掉。
+        logger.warning(
+            "job_check_dependency_unavailable category=%s", type(error).__name__
+        )
         return None
     if not isinstance(result, dict):
+        logger.warning("job_check_dependency_unavailable category=InvalidResult")
         return None
     return result
 
