@@ -11,7 +11,7 @@ defineEmits<{ 'open-history': []; 'open-upload': [] }>()
 const draft = computed(() => props.workspace.draft)
 const active = computed(() => props.workspace.active)
 const confirmed = computed(() =>
-  Boolean(active.value && draft.value?.extracted && props.workspace.draft_matches_active),
+  Boolean(active.value && (!draft.value || (draft.value.extracted && props.workspace.draft_matches_active))),
 )
 const isEmpty = computed(() => !draft.value && !active.value)
 const badgeText = computed(() => {
@@ -57,7 +57,7 @@ const updatedLabel = computed(() =>
             <span v-if="active" class="version-pill">当前生效 V{{ active.version_number }}</span>
             <span v-else class="version-pill is-muted">尚无生效版本</span>
             <span v-if="active && draft && !workspace.draft_matches_active" class="draft-pill">正在编辑草稿 · 尚未生效</span>
-            <span v-else-if="confirmed" class="effective-note">当前草稿即生效版本</span>
+            <span v-else-if="confirmed && draft" class="effective-note">当前草稿即生效版本</span>
           </div>
         </div>
       </div>

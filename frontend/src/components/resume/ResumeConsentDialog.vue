@@ -14,6 +14,19 @@ const props = defineProps<{
 const emit = defineEmits<{ 'update:open': [open: boolean]; confirm: [] }>()
 
 const agreed = ref(false)
+const elapsedSeconds = ref(0)
+watch(
+  () => props.busy,
+  (busy, _, onCleanup) => {
+    if (!busy) return
+    elapsedSeconds.value = 0
+    const started = performance.now()
+    const timer = window.setInterval(() => {
+      elapsedSeconds.value = Math.floor((performance.now() - started) / 1000)
+    }, 500)
+    onCleanup(() => window.clearInterval(timer))
+  },
+)
 watch(
   () => props.open,
   (open) => {
@@ -27,12 +40,12 @@ function setOpen(open: boolean): void {
 
 <template>
   <Dialog :open="open" @update:open="setOpen">
-    <DialogContent show-close-button class="max-w-[540px] p-0">
+    <DialogContent :show-close-button="!busy" class="max-w-[540px] p-0">
       <div class="dialog-head">
         <span class="dialog-icon"><Sparkles :size="19" /></span>
         <div>
-          <DialogTitle class="dialog-title">授权 AI 信息提取</DialogTitle>
-          <DialogDescription class="dialog-desc">上传文件不等于同意外发；此步骤必须由你主动授权。</DialogDescription>
+          <DialogTitle class="dialog-title">{{ busy ? '正在提取简历' : '授权 AI 信息提取' }}</DialogTitle>
+          <DialogDescription class="dialog-desc">{{ busy ? '提取完成后会打开草稿供你核对。' : isMock ? '生成待核对的演示草稿。' : '将简历文本发送给已配置的模型，生成待核对的草稿。' }}</DialogDescription>
         </div>
       </div>
       <div class="dialog-body">
@@ -40,25 +53,21 @@ function setOpen(open: boolean): void {
           <span>待处理文件</span>
           <strong>{{ filename || '当前简历草稿' }}</strong>
         </div>
-        <div class="consent-explain">
-          <p v-if="isMock"><strong>当前为演示模式：</strong>不会调用任何外部模型；但仍保留相同的明确授权步骤，方便体验真实流程。</p>
-          <p v-else><strong>真实模式：</strong>下一步会调用当前配置的外部模型，将清洗后的简历文本发送用于生成结构化草稿。请确认你同意此次外发。</p>
-          <ul>
-            <li>上传 PDF 并解析原文时不会调用外部模型。</li>
-            <li>本次授权只用于这一次信息提取，不会自动开启 AI 助手的简历读取授权。</li>
-            <li>提取先进入草稿；在你主动确认前，不会成为可信已确认简历。</li>
-          </ul>
+        <div v-if="busy" class="extract-progress">
+          <div class="progress-status">
+            <span id="resume-extract-progress" role="status">正在生成结构化草稿…</span>
+            <span>已等待 {{ elapsedSeconds }} 秒</span>
+          </div>
+          <progress aria-labelledby="resume-extract-progress" />
         </div>
-        <label class="consent-check">
-          <input v-model="agreed" type="checkbox" :disabled="busy" />
-          <span>
-            我已阅读并同意将清洗后的简历文本发送给当前配置的外部模型，用于本次结构化信息提取。
-          </span>
+        <label v-if="!busy" class="consent-check">
+          <input v-model="agreed" type="checkbox" />
+          <span>{{ isMock ? '同意开始模拟提取。' : '同意将简历文本发送给当前模型，用于本次信息提取。' }}</span>
         </label>
-        <div v-if="error" class="form-error" role="alert"><CircleAlert :size="14" /><span>{{ error }}</span></div>
+        <div v-if="error && !busy" class="form-error" role="alert"><CircleAlert :size="14" /><span>{{ error }}</span></div>
       </div>
       <div class="dialog-foot">
-        <Button variant="outline" :disabled="busy" @click="setOpen(false)">暂不授权</Button>
+        <Button v-if="!busy" variant="outline" @click="setOpen(false)">暂不授权</Button>
         <Button :disabled="busy || !agreed" @click="emit('confirm')">
           <LoaderCircle v-if="busy" :size="14" class="spin" />
           <ShieldCheck v-else :size="14" />
@@ -77,10 +86,10 @@ function setOpen(open: boolean): void {
 .dialog-body { display: grid; gap: 12px; padding: 4px 22px 16px; }
 .target-file { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; padding: 8px 10px; border: 1px solid #e7e9f2; border-radius: 8px; background: #fafbfe; font-size: 11px; color: #888ca3; }
 .target-file strong { color: #454862; font-weight: 600; overflow-wrap: anywhere; }
-.consent-explain { padding: 11px 12px; border: 1px solid #e3e6f8; border-radius: 9px; background: #f8f9ff; color: #5b5f80; font-size: 11.5px; line-height: 1.75; }
 .consent-explain p { margin: 0; }
-.consent-explain strong { color: #474b79; font-weight: 600; }
-.consent-explain ul { margin: 7px 0 0; padding-left: 17px; color: #74788f; }
+.extract-progress { display: grid; gap: 8px; color: #4b5070; font-size: 12px; }
+.progress-status { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; }
+.extract-progress progress { width: 100%; height: 9px; accent-color: #6366f1; }
 .consent-check { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; color: #3e415d; font-size: 12px; line-height: 1.65; }
 .consent-check input { width: 15px; height: 15px; flex: 0 0 auto; margin-top: 2px; accent-color: #6366f1; }
 .form-error { display: flex; align-items: flex-start; gap: 6px; padding: 9px 10px; border: 1px solid #f0cdcb; border-radius: 8px; background: #fff5f4; color: #a74646; font-size: 11.5px; line-height: 1.55; }

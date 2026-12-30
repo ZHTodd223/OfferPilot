@@ -572,6 +572,39 @@ class ResumeUploadAndExtractionApiTests(ResumeApiTestBase):
 
 
 class ResumeDraftAndVersionApiTests(ResumeApiTestBase):
+    def test_discard_first_draft_returns_empty_workspace(self):
+        client = self.make_client()
+        revision = self.upload_and_extract(client)["draft"]["revision"]
+        response = client.delete("/api/resumes/draft", params={"expected_revision": revision})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json(), {
+            "draft": None, "active": None, "draft_matches_active": False, "version_count": 0,
+        })
+
+    def test_discard_draft_preserves_active_version_and_invalidates_old_revision(self):
+        client = self.make_client()
+        confirmed = self.confirmed_workspace(client)
+        url = "/api/resumes/draft"
+        active_revision = confirmed["draft"]["revision"]
+        self.assertEqual(client.delete(url, params={"expected_revision": active_revision}).status_code, 409)
+
+        pending = self.upload(client)
+        self.assertEqual(pending.status_code, 201, pending.text)
+        revision = pending.json()["draft"]["revision"]
+        self.assertEqual(client.delete(url, params={"expected_revision": active_revision}).status_code, 409)
+        response = client.delete(url, params={"expected_revision": revision})
+        self.assertEqual(response.status_code, 200, response.text)
+        cleared = response.json()
+        self.assertIsNone(cleared["draft"])
+        self.assertEqual(cleared["active"], confirmed["active"])
+        self.assertEqual(cleared["version_count"], confirmed["version_count"])
+        self.assertEqual(client.get("/api/resumes/workspace").json(), cleared)
+        self.assertEqual(client.get(url + "/source", params={"revision": revision + 1}).status_code, 404)
+        next_upload = self.upload(client)
+        self.assertEqual(next_upload.status_code, 201, next_upload.text)
+        self.assertGreater(next_upload.json()["draft"]["revision"], revision)
+        self.assertEqual(self.fake_model.calls, 1)
+
     def test_edit_cancel_save_provenance_and_validation_are_truthful(self):
         client = self.make_client()
         workspace = self.upload_and_extract(client)

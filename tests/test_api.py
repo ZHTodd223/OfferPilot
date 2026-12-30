@@ -219,7 +219,7 @@ class ApiDocsAndHealthTests(ApiTestBase):
         expected = {
             "/api/health": {"get"},
             "/api/resumes/workspace": {"get"},
-            "/api/resumes/draft": {"get", "patch"},
+            "/api/resumes/draft": {"get", "patch", "delete"},
             "/api/resumes/upload": {"post"},
             "/api/resumes/draft/extract": {"post"},
             "/api/resumes/draft/confirm": {"post"},

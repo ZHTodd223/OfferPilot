@@ -65,6 +65,8 @@ def _detail_response(version: StoredResumeVersion, *, active_version_id: str | N
 
 def _draft_response(workspace: StoredResumeWorkspace) -> ResumeDraftResponse:
     record = workspace.record
+    if record is None:
+        raise ResumeNotFoundError("当前没有简历草稿，请先上传 PDF。")
     return ResumeDraftResponse(
         filename=record.filename,
         page_count=workspace.page_count,
@@ -86,7 +88,7 @@ def _workspace_response(workspace: StoredResumeWorkspace | None) -> ResumeWorksp
         )
     active_id = workspace.active_version.version_id if workspace.active_version else None
     return ResumeWorkspaceResponse(
-        draft=_draft_response(workspace),
+        draft=_draft_response(workspace) if workspace.record is not None else None,
         active=(_detail_response(workspace.active_version, active_version_id=active_id) if workspace.active_version else None),
         draft_matches_active=workspace.draft_matches_active,
         version_count=workspace.version_count,
@@ -116,6 +118,16 @@ def get_resume_draft(
     if workspace is None:
         raise ResumeNotFoundError("当前没有简历草稿，请先上传 PDF。")
     return _draft_response(workspace)
+
+
+@router.delete("/draft", response_model=ResumeWorkspaceResponse, summary="取消未确认的简历草稿")
+def discard_resume_draft(
+    response: Response,
+    expected_revision: Annotated[int, Query(ge=0)],
+    service: ResumeWorkspaceService = Depends(require_resume_workspace),
+) -> ResumeWorkspaceResponse:
+    _no_store(response)
+    return _workspace_response(service.discard_draft(expected_revision))
 
 
 @router.post(
