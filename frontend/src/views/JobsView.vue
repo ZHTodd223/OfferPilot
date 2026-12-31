@@ -72,6 +72,7 @@ const matchNotice = ref("");
 const mobilePane = ref<"list" | "detail">("list");
 const showAllWarnings = ref(false);
 const handoffBusy = ref(false);
+const verifyingIdentities = ref<Set<string>>(new Set());
 const prefillNotice = ref("");
 let suppressFilterPersist = false;
 let searchSeq = 0;
@@ -285,6 +286,57 @@ async function handleToggleFavorite(item: JobItem) {
   await controller.toggleFavorite(item);
   favoriteSet.value = controller.favoriteIdentities();
   if (tab.value === "favorites") await refreshFavorites();
+}
+
+function setVerifying(identity: string, active: boolean) {
+  const next = new Set(verifyingIdentities.value);
+  if (active) next.add(identity); else next.delete(identity);
+  verifyingIdentities.value = next;
+}
+
+function applyVerification(item: JobItem) {
+  const identity = jobIdentity(item);
+  const patch = {
+    availability_state: item.availability_state,
+    availability_reason: item.availability_reason,
+    availability_link: item.availability_link,
+    source_message: item.source_message,
+  };
+  const jobs = controller.searchResult?.jobs;
+  if (jobs) {
+    const index = jobs.findIndex((entry) => jobIdentity(entry) === identity && entry.snapshot_hash === item.snapshot_hash);
+    if (index >= 0) jobs[index] = { ...jobs[index], ...patch };
+  }
+  const favoriteIndex = favorites.value.findIndex(
+    (entry) => jobIdentity(entry) === identity && entry.snapshot_hash === item.snapshot_hash,
+  );
+  if (favoriteIndex >= 0) favorites.value[favoriteIndex] = { ...favorites.value[favoriteIndex], ...patch };
+}
+
+async function handleBrowserVerify() {
+  const item = selectedItem.value;
+  if (!item) return;
+  const identity = jobIdentity(item);
+  if (verifyingIdentities.value.has(identity)) return;
+  setVerifying(identity, true);
+  controller.clearFeedback();
+  try {
+    const response = await controller.verifyJobBrowser(item);
+    if (!response) return;
+    if (!response.updated) {
+      controller.notice = response.message;
+      return;
+    }
+    applyVerification(response.item);
+    // 可用性变化会影响批量匹配的排除范围，旧批次不能继续展示为当前结论。
+    if (matchBatch.value?.is_current) {
+      matchBatch.value = null;
+      matchFilter.value = "all";
+      matchNotice.value = "岗位状态已更新，旧匹配结果已失效，请重新执行批量匹配。";
+    }
+  } finally {
+    setVerifying(identity, false);
+  }
 }
 
 async function handleMatch() {
@@ -569,10 +621,12 @@ function cityButtonText() {
               :match="selectedMatch"
               :favorite="selectedItem ? favoriteSet.has(jobIdentity(selectedItem)) : false"
               :busy="handoffBusy"
+              :verifying="selectedItem ? verifyingIdentities.has(jobIdentity(selectedItem)) : false"
               :is-mock="controller.isMock"
               @toggle-favorite="selectedItem && handleToggleFavorite(selectedItem)"
               @ai-analysis="handoffToAssistant('analysis')"
               @prepare-materials="handoffToAssistant('materials')"
+              @deep-verify="handleBrowserVerify"
             />
           </div>
         </div>

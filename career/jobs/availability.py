@@ -15,17 +15,23 @@ import ipaddress
 import logging
 import os
 import re
+import threading
+import time
 from datetime import date
 from pathlib import Path
 
 from career.jobs.models import Job, JobStatus
 from career.jobs.validation_cache import (
     DEFAULT_CAPACITY,
+    DETECTION_METHOD_BROWSER,
+    DETECTION_METHOD_PLATFORM,
     DETECTION_METHOD_STATIC_HTTP,
     FlightToken,
     ValidationCache,
     ValidationCacheKey,
+    is_conclusive_probe_result,
     make_validation_cache_key,
+    probe_result_strength,
     ttl_for_probe_result,
 )
 
@@ -34,7 +40,13 @@ logger = logging.getLogger(__name__)
 JOB_RADAR_SOURCE = "job_radar"
 MAX_PROBE_JOBS = 6
 PROBE_BUDGET_SECONDS = 2.0
+BROWSER_PROBE_BUDGET_SECONDS = 8.0
 _FOLLOWER_WAIT_SECONDS = PROBE_BUDGET_SECONDS + 1.0
+_PROBE_METHODS = {
+    DETECTION_METHOD_STATIC_HTTP: ("career.jobs.link_probe", "probe_jobs"),
+    DETECTION_METHOD_PLATFORM: ("career.jobs.platform_probe", "probe_platform_jobs"),
+    DETECTION_METHOD_BROWSER: ("career.jobs.browser_probe", "probe_browser_jobs"),
+}
 
 JOB_CHECK_ENV = "OFFERPILOT_JOB_CHECK"
 JOB_CHECK_OFF = "off"
@@ -49,10 +61,13 @@ JOB_ALLOWED_HOSTS_ENV = "OFFERPILOT_JOB_HOSTS"
 JOB_ALLOWED_HOSTS_FILE_ENV = "OFFERPILOT_JOB_HOSTS_FILE"
 
 _EXCLUDED_STATES = frozenset({"closed", "expired"})
-_ALLOWED_STATES = frozenset({"closed", "expired", "suspect", "unknown"})
+_ALLOWED_STATES = frozenset({"closed", "expired", "open", "suspect", "unknown"})
 _ALLOWED_LINKS = frozenset({"missing", "unchecked", "reachable", "broken", "restricted", "error"})
 _PROBE_REASONS = frozenset(
-    {"page_closed", "http_404", "http_410", "restricted", "unverified", "probe_error", "skipped"}
+    {
+        "page_closed", "source_open", "http_404", "http_410", "restricted",
+        "unverified", "probe_error", "skipped",
+    }
 )
 _UNKNOWN_PROBE_COMBINATIONS = frozenset(
     {
@@ -203,6 +218,10 @@ def _valid_probe_result(entry: object) -> dict[str, str] | None:
         if link == "reachable" and reason == "page_closed":
             return _result(state, link, reason)
         return None
+    if state == "open":
+        if link == "reachable" and reason == "source_open":
+            return _result(state, link, reason)
+        return None
     if state == "suspect":
         if link == "broken" and reason in {"http_404", "http_410"}:
             return _result(state, link, reason)
@@ -219,12 +238,17 @@ def _probe_degraded() -> dict[str, str]:
     return _result("unknown", "error", "probe_error")
 
 
-def _call_probe(batch: list[Job]) -> dict | None:
-    """在外部验证边界导入并调用 B；异常只记录类别，不泄露链接或堆栈。"""
+def _call_probe_method(method: str, batch: list[Job], *, deadline: float) -> dict | None:
+    """按探测方式导入并调用对应探针；异常只记录类别，不泄露链接或堆栈。"""
+    spec = _PROBE_METHODS.get(method)
+    if spec is None:
+        return None
+    module_name, function_name = spec
+    budget_s = max(deadline - time.monotonic(), 0.0)
     try:
-        link_probe = importlib.import_module("career.jobs.link_probe")
-        probe_jobs = getattr(link_probe, "probe_jobs")
-        probed = probe_jobs(batch, budget_s=PROBE_BUDGET_SECONDS)
+        module = importlib.import_module(module_name)
+        probe = getattr(module, function_name)
+        probed = probe(batch, budget_s=budget_s)
     except Exception as error:  # noqa: BLE001 - 外部验证失败必须降级而不是中断调用方
         logger.warning("job_availability_probe_failed category=%s", type(error).__name__)
         return None
@@ -234,41 +258,135 @@ def _call_probe(batch: list[Job]) -> dict | None:
     return probed
 
 
-def _finish_cache_token(token: FlightToken, result: dict[str, str]) -> None:
+def _run_probe_groups(exec_jobs: dict[str, list[Job]], *, deadline: float) -> dict[str, dict | None]:
+    """平台与静态组共享同一截止时间并发执行；任一组失败只影响本组岗位。"""
+    if not exec_jobs:
+        return {}
+    items = list(exec_jobs.items())
+    if len(items) == 1:
+        method, jobs = items[0]
+        return {method: _call_probe_method(method, jobs, deadline=deadline)}
+    # 固定长度列表按索引写入，线程超时后即使晚到也不会改变调用方看到的字典结构。
+    slots: list[dict | None] = [None] * len(items)
+    threads: list[threading.Thread] = []
+    for index, (method, jobs) in enumerate(items[:-1]):
+        def runner(
+            slot: int = index,
+            group_method: str = method,
+            group_jobs: list[Job] = jobs,
+        ) -> None:
+            slots[slot] = _call_probe_method(
+                group_method, group_jobs, deadline=deadline
+            )
+        thread = threading.Thread(
+            target=runner, name=f"job-availability-{method}", daemon=True
+        )
+        thread.start()
+        threads.append(thread)
+    last_method, last_jobs = items[-1]
+    slots[-1] = _call_probe_method(last_method, last_jobs, deadline=deadline)
+    for thread in threads:
+        thread.join(timeout=max(deadline - time.monotonic(), 0.0) + 0.25)
+    return {
+        items[index][0]: (slots[index] if not thread.is_alive() else None)
+        for index, thread in enumerate(threads)
+    } | {last_method: slots[-1]}
+
+
+def _finish_cache_token(token: FlightToken, result: dict[str, str]) -> dict[str, str] | None:
     try:
-        token.finish(result, ttl_for_probe_result(result))
+        return token.finish(result, ttl_for_probe_result(result))
     except Exception as error:  # noqa: BLE001 - 缓存故障不能中断岗位状态返回
         logger.warning("job_availability_cache_failed category=%s", type(error).__name__)
+        return None
+
+
+def _read_cached(cache: ValidationCache, job: Job, method: str) -> tuple[str, dict[str, str] | None]:
+    getter = getattr(cache, "get", None)
+    if not callable(getter):
+        return "missing", None
+    try:
+        key = make_validation_cache_key(job, detection_method=method)
+        cached = getter(key)
+    except Exception as error:  # noqa: BLE001 - 缓存异常降级为真实探测
+        logger.warning("job_availability_cache_failed category=%s", type(error).__name__)
+        return "error", None
+    if cached is None:
+        return "missing", None
+    accepted = _valid_probe_result(cached)
+    if accepted is None:
+        try:
+            cache.discard(key)
+        except Exception:  # noqa: BLE001 - 丢弃损坏缓存失败不影响探测
+            pass
+        return "missing", None
+    return "ok", accepted
+
+
+def _best_conclusive_cached(
+    cache: ValidationCache, job: Job, methods: list[str]
+) -> tuple[str, dict[str, str] | None]:
+    """只跨方法复用明确结论；弱提示留给计划使用的探测方式重新核实。"""
+    best: dict[str, str] | None = None
+    for method in methods:
+        status, accepted = _read_cached(cache, job, method)
+        if status == "error":
+            return "error", None
+        if status == "ok" and accepted is not None and is_conclusive_probe_result(accepted):
+            if best is None or probe_result_strength(accepted) > probe_result_strength(best):
+                best = accepted
+    return "ok", best
 
 
 def _resolve_cached_or_claimed(
     batch: list[Job],
     *,
     results: dict[str, dict[str, str]],
-    detection_method: str,
+    exec_methods: dict[str, str],
+    cache_methods: dict[str, str],
+    active_methods: list[str],
     cache: ValidationCache | None,
+    force_refresh: bool,
 ) -> tuple[
     list[Job],
     dict[str, tuple[ValidationCacheKey, FlightToken]],
-    list[tuple[str, FlightToken]],
+    list[tuple[Job, FlightToken]],
+    dict[str, str],
 ]:
     """拆分缓存命中、本调用负责验证的岗位及等待其他并发验证的岗位。"""
     probe_jobs: list[Job] = []
     leader_tokens: dict[str, tuple[ValidationCacheKey, FlightToken]] = {}
-    followers: list[tuple[str, FlightToken]] = []
+    followers: list[tuple[Job, FlightToken]] = []
+    leader_methods: dict[str, str] = {}
     cache_broken = False
     for job in batch:
         identity = job.identity
+        exec_method = exec_methods[identity]
         if cache is None or cache_broken:
             probe_jobs.append(job)
+            leader_methods[identity] = exec_method
             continue
+        if not force_refresh:
+            status, strong = _best_conclusive_cached(cache, job, active_methods)
+            if status == "ok" and strong is not None:
+                results[identity] = strong
+                continue
+            if status == "error":
+                cache_broken = True
+                probe_jobs.append(job)
+                leader_methods[identity] = exec_method
+                continue
         try:
-            key = make_validation_cache_key(job, detection_method=detection_method)
-            cached, token = cache.acquire(key)
+            key = make_validation_cache_key(job, detection_method=cache_methods[identity])
+            if force_refresh:
+                cached, token = cache.acquire(key, ignore_cached=True)
+            else:
+                cached, token = cache.acquire(key)
         except Exception as error:  # noqa: BLE001 - 缓存异常直接回落真实探测
             logger.warning("job_availability_cache_failed category=%s", type(error).__name__)
             cache_broken = True
             probe_jobs.append(job)
+            leader_methods[identity] = exec_method
             continue
         if cached is not None:
             accepted_cached = _valid_probe_result(cached)
@@ -279,17 +397,25 @@ def _resolve_cached_or_claimed(
                 cache.discard(key)
             except Exception:  # noqa: BLE001 - 丢弃损坏缓存失败不影响探测
                 pass
-            probe_jobs.append(job)
-            continue
+            try:
+                cached, token = cache.acquire(key, ignore_cached=True)
+            except Exception as error:  # noqa: BLE001 - 缓存异常直接回落真实探测
+                logger.warning("job_availability_cache_failed category=%s", type(error).__name__)
+                cache_broken = True
+                probe_jobs.append(job)
+                leader_methods[identity] = exec_method
+                continue
         if token is not None:
             if token.leader:
                 probe_jobs.append(job)
                 leader_tokens[identity] = (key, token)
+                leader_methods[identity] = exec_method
             else:
-                followers.append((identity, token))
+                followers.append((job, token))
             continue
         probe_jobs.append(job)
-    return probe_jobs, leader_tokens, followers
+        leader_methods[identity] = exec_method
+    return probe_jobs, leader_tokens, followers, leader_methods
 
 
 def _merge_probe_results(
@@ -300,14 +426,7 @@ def _merge_probe_results(
     leader_tokens: dict[str, tuple[ValidationCacheKey, FlightToken]],
 ) -> None:
     if probed is None:
-        for job in probe_jobs:
-            identity = job.identity
-            result = _probe_degraded()
-            results[identity] = result
-            token_spec = leader_tokens.get(identity)
-            if token_spec is not None:
-                _finish_cache_token(token_spec[1], result)
-        return
+        probed = {}
 
     batch_set = {job.identity for job in probe_jobs}
     extra = set(probed) - batch_set
@@ -325,10 +444,79 @@ def _merge_probe_results(
                 result = _probe_degraded()
             else:
                 result = accepted
-        results[identity] = result
         token_spec = leader_tokens.get(identity)
         if token_spec is not None:
-            _finish_cache_token(token_spec[1], result)
+            effective = _finish_cache_token(token_spec[1], result)
+            if effective is not None:
+                result = effective
+        results[identity] = result
+
+
+def _wait_for_followers(
+    followers: list[tuple[Job, FlightToken]],
+    *,
+    wait_seconds: float,
+    results: dict[str, dict[str, str]],
+    cache: ValidationCache | None,
+    active_methods: list[str],
+) -> None:
+    for job, token in followers:
+        identity = job.identity
+        try:
+            shared = token.wait(wait_seconds)
+        except Exception as error:  # noqa: BLE001 - 并发等待异常降级为未核实
+            logger.warning("job_availability_cache_failed category=%s", type(error).__name__)
+            shared = None
+        accepted = _valid_probe_result(shared) if shared is not None else None
+        if accepted is None:
+            accepted = _probe_degraded()
+        if cache is not None:
+            status, strong = _best_conclusive_cached(cache, job, active_methods)
+            if (
+                status == "ok"
+                and strong is not None
+                and probe_result_strength(strong) > probe_result_strength(accepted)
+            ):
+                accepted = strong
+        results[identity] = accepted
+
+
+def _prefer_strong_cached(
+    batch: list[Job],
+    *,
+    results: dict[str, dict[str, str]],
+    cache: ValidationCache | None,
+    active_methods: list[str],
+) -> None:
+    if cache is None:
+        return
+    for job in batch:
+        identity = job.identity
+        current = results.get(identity)
+        if current is None:
+            continue
+        status, strong = _best_conclusive_cached(cache, job, active_methods)
+        if (
+            status == "ok"
+            and strong is not None
+            and probe_result_strength(strong) > probe_result_strength(current)
+        ):
+            results[identity] = strong
+
+
+def _platform_supported_identities(batch: list[Job]) -> set[str]:
+    if not job_platform_enabled():
+        return set()
+    try:
+        module = importlib.import_module("career.jobs.platform_probe")
+        support = getattr(module, "supported_jobs")
+        selected = support(batch)
+    except Exception as error:  # noqa: BLE001 - 平台能力异常时回落到通用 HTTP
+        logger.warning("job_availability_platform_unavailable category=%s", type(error).__name__)
+        return set()
+    if not isinstance(selected, (list, tuple, set)):
+        return set()
+    return {item.identity for item in selected if isinstance(item, Job)}
 
 
 def assess_jobs(
@@ -337,11 +525,12 @@ def assess_jobs(
     today: date,
     online: bool = False,
     detection_method: str = DETECTION_METHOD_STATIC_HTTP,
+    force_refresh: bool = False,
 ) -> dict[str, dict[str, str]]:
-    """先本地评估全部岗位，联网时一次批量验证最多 6 个合格的 Job Radar 岗位。
+    """按本地→缓存→平台→通用 HTTP 顺序验证，浏览器仅在显式请求且已启用时执行。
 
-    ``detection_method`` 仅用于缓存键隔离，为后续浏览器/平台探测预留；在对应
-    实现接入调度前，实际探测方式不因该参数改变。
+    普通批量保持每批最多 6 个岗位；平台与静态探测共享 2 秒截止时间，平台不支持的
+    岗位由通用 HTTP 探测。显式浏览器使用独立 8 秒预算，不进入默认同步匹配流程。
     """
     results: dict[str, dict[str, str]] = {}
     seen: set[str] = set()
@@ -381,29 +570,79 @@ def assess_jobs(
             logger.warning("job_availability_cache_failed category=%s", type(error).__name__)
             cache = None
 
-    probe_jobs, leader_tokens, followers = _resolve_cached_or_claimed(
+    explicit_browser = (
+        detection_method == DETECTION_METHOD_BROWSER and job_browser_enabled()
+    )
+    exec_methods: dict[str, str] = {}
+    cache_methods: dict[str, str] = {}
+    if explicit_browser:
+        for job in batch:
+            exec_methods[job.identity] = DETECTION_METHOD_BROWSER
+            cache_methods[job.identity] = DETECTION_METHOD_BROWSER
+        active_methods = [DETECTION_METHOD_BROWSER]
+        strong_methods = [DETECTION_METHOD_BROWSER]
+        if job_platform_enabled():
+            strong_methods.append(DETECTION_METHOD_PLATFORM)
+        strong_methods.append(DETECTION_METHOD_STATIC_HTTP)
+        budget_seconds = BROWSER_PROBE_BUDGET_SECONDS
+    else:
+        platform_ids = _platform_supported_identities(batch)
+        for job in batch:
+            if job.identity in platform_ids:
+                exec_methods[job.identity] = DETECTION_METHOD_PLATFORM
+                cache_methods[job.identity] = DETECTION_METHOD_PLATFORM
+            else:
+                exec_methods[job.identity] = DETECTION_METHOD_STATIC_HTTP
+                cache_methods[job.identity] = DETECTION_METHOD_STATIC_HTTP
+            if detection_method == DETECTION_METHOD_BROWSER and not job_browser_enabled():
+                # 旧调用方显式指定 browser 但能力未开启：沿用其缓存命名空间，实际回退静态。
+                cache_methods[job.identity] = detection_method
+        active_methods = []
+        if job_browser_enabled():
+            active_methods.append(DETECTION_METHOD_BROWSER)
+        if job_platform_enabled():
+            active_methods.append(DETECTION_METHOD_PLATFORM)
+        active_methods.append(DETECTION_METHOD_STATIC_HTTP)
+        strong_methods = active_methods
+        budget_seconds = PROBE_BUDGET_SECONDS
+
+    probe_jobs, leader_tokens, followers, leader_methods = _resolve_cached_or_claimed(
         batch,
         results=results,
-        detection_method=detection_method,
+        exec_methods=exec_methods,
+        cache_methods=cache_methods,
+        active_methods=active_methods,
         cache=cache,
+        force_refresh=force_refresh,
     )
 
     if probe_jobs:
-        probed = _call_probe(probe_jobs)
+        exec_jobs: dict[str, list[Job]] = {}
+        for method in (DETECTION_METHOD_PLATFORM, DETECTION_METHOD_STATIC_HTTP, DETECTION_METHOD_BROWSER):
+            group = [job for job in probe_jobs if leader_methods.get(job.identity) == method]
+            if group:
+                exec_jobs[method] = group
+        deadline = time.monotonic() + float(budget_seconds)
+        group_results = _run_probe_groups(exec_jobs, deadline=deadline)
+        combined: dict[str, dict[str, str]] = {}
+        for method_result in group_results.values():
+            if isinstance(method_result, dict):
+                combined.update(method_result)
         _merge_probe_results(
             probe_jobs,
-            probed,
+            combined,
             results=results,
             leader_tokens=leader_tokens,
         )
 
-    for identity, token in followers:
-        try:
-            shared = token.wait(_FOLLOWER_WAIT_SECONDS)
-        except Exception as error:  # noqa: BLE001 - 并发等待异常降级为未核实
-            logger.warning("job_availability_cache_failed category=%s", type(error).__name__)
-            shared = None
-        accepted = _valid_probe_result(shared) if shared is not None else None
-        results[identity] = accepted if accepted is not None else _probe_degraded()
-
+    _wait_for_followers(
+        followers,
+        wait_seconds=float(budget_seconds) + 1.0,
+        results=results,
+        cache=cache,
+        active_methods=strong_methods,
+    )
+    _prefer_strong_cached(
+        batch, results=results, cache=cache, active_methods=strong_methods
+    )
     return results

@@ -133,10 +133,12 @@ def interpret_ok(
             return lp._probe_error()
         expected_post_id = dict(request.params).get("postId", "")
         actual_post_id = data.get("postId")
-        if actual_post_id not in (None, "") and str(actual_post_id).strip() != expected_post_id:
+        if actual_post_id in (None, ""):
+            # 缺少目标岗位 ID 时无法确认业务字段属于当前岗位，只标记不可核实。
+            return lp._unverified()
+        if str(actual_post_id).strip() != expected_post_id:
             return lp._probe_error()
-        # 仅确认岗位仍开放，不据此推断在招。
-        return lp._unverified()
+        return lp._result("open", "reachable", "source_open")
 
     if state_value == "500":
         normalized = lp._norm_phrase(msg_text)

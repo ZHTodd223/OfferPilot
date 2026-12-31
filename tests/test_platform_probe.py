@@ -114,9 +114,9 @@ class PlatformProbeTests(unittest.TestCase):
         self.assertEqual(results[closed_job.identity], {
             "state": "closed", "link": "reachable", "reason": "page_closed",
         })
-        # 开放岗位不能被判为在招/可投，只能标记为不可核实。
+        # 仅当响应明确返回且匹配目标岗位 ID 时才标记来源开放。
         self.assertEqual(results[open_job.identity], {
-            "state": "unknown", "link": "reachable", "reason": "unverified",
+            "state": "open", "link": "reachable", "reason": "source_open",
         })
 
     def test_beisen_api_closed_without_id_field_uses_request_identity(self):
@@ -129,6 +129,28 @@ class PlatformProbeTests(unittest.TestCase):
             }),
         )
         self.assertEqual(results[job.identity]["state"], "closed")
+
+    def test_beisen_api_open_requires_matching_target_identity(self):
+        job = make_job("beisen-5i5j:1", BEISEN_URL)
+        results, _ = self.run_probe(
+            jobs=[job],
+            handler=lambda request: httpx.Response(200, json={
+                "Code": 200, "Data": {"Status": 1},
+            }),
+        )
+        self.assertEqual(results[job.identity], {
+            "state": "unknown", "link": "reachable", "reason": "unverified",
+        })
+        results, _ = self.run_probe(
+            jobs=[job],
+            handler=lambda request: httpx.Response(200, json={
+                "Code": 200,
+                "Data": {"Id": "11111111-1111-1111-1111-111111111111", "Status": 1},
+            }),
+        )
+        self.assertEqual(results[job.identity], {
+            "state": "unknown", "link": "error", "reason": "probe_error",
+        })
 
     def test_beisen_api_identity_mismatch_and_errors(self):
         job = make_job("beisen-5i5j:1", BEISEN_URL)
@@ -272,7 +294,7 @@ class PlatformProbeTests(unittest.TestCase):
             "state": "closed", "link": "reachable", "reason": "page_closed",
         })
         self.assertEqual(results[open_job.identity], {
-            "state": "unknown", "link": "reachable", "reason": "unverified",
+            "state": "open", "link": "reachable", "reason": "source_open",
         })
         # 官网整体关闭不是单个岗位停招。
         self.assertEqual(results[site_closed_job.identity], {
@@ -313,6 +335,21 @@ class PlatformProbeTests(unittest.TestCase):
         results, _ = self.run_probe(
             jobs=[job],
             handler=lambda request: httpx.Response(200, json={"state": "500"}),
+        )
+        self.assertEqual(results[job.identity], {
+            "state": "unknown", "link": "reachable", "reason": "unverified",
+        })
+
+    def test_hotjob_open_requires_matching_post_id(self):
+        job = make_job(
+            "hotjob-1:1",
+            "https://wecruit.hotjob.cn/SU6426c1e1bef57c1e26962897/pb/posDetail.html?postId=abcdef123456",
+        )
+        results, _ = self.run_probe(
+            jobs=[job],
+            handler=lambda request: httpx.Response(200, json={
+                "state": "200", "data": {"postName": "开放岗位"},
+            }),
         )
         self.assertEqual(results[job.identity], {
             "state": "unknown", "link": "reachable", "reason": "unverified",

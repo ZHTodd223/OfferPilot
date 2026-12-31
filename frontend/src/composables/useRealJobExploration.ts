@@ -10,6 +10,7 @@ import type {
   ManualDraftPayload,
   ManualImportRecord,
   MatchBatchResponse,
+  JobBrowserVerificationResponse,
   ResultTab,
   TrustedJobHandoffResponse,
 } from "../types/jobs";
@@ -167,6 +168,19 @@ export function useRealJobExploration(): JobExplorationController {
     }
   }
 
+  async function verifyJobBrowser(item: JobItem): Promise<JobBrowserVerificationResponse | null> {
+    error.value = "";
+    notice.value = "";
+    try {
+      const response = await jobsApi.verifyJobBrowser(item);
+      notice.value = response.message;
+      return response;
+    } catch (err: unknown) {
+      error.value = `浏览器深度验证失败：${messageOf(err)}`;
+      return null;
+    }
+  }
+
   async function handoffToAssistant(sessionId: string, item: JobItem): Promise<TrustedJobHandoffResponse | null> {
     try {
       return await jobsApi.trustedHandoff({
@@ -193,6 +207,7 @@ export function useRealJobExploration(): JobExplorationController {
     toggleFavorite,
     favoriteIdentities: () => new Set(favorites.value),
     matchBatch,
+    verifyJobBrowser,
     validateMatchBatch,
     prepareImport,
     extractImport,

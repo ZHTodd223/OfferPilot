@@ -12,7 +12,7 @@ from career.jobs.models import Job, RecruitType
 from career.matching.models import CriterionResult, PreferenceMismatch
 
 SOURCE_LABELS = {"job_radar": "Job Radar", "offerdao": "OfferDao", "manual": "手动导入"}
-JobAvailabilityState = Literal["closed", "expired", "suspect", "unknown"]
+JobAvailabilityState = Literal["closed", "expired", "open", "suspect", "unknown"]
 JobAvailabilityLink = Literal["missing", "unchecked", "reachable", "broken", "restricted", "error"]
 MATCH_CATEGORY_ORDER = ("condition_match", "needs_review", "hard_mismatch", "unmatched")
 MATCH_CATEGORY_LABELS = {
@@ -80,6 +80,16 @@ class JobExplorationItem(BaseModel):
     availability_state: JobAvailabilityState | None = None
     availability_reason: str | None = None
     availability_link: JobAvailabilityLink | None = None
+
+
+class JobBrowserVerificationResponse(BaseModel):
+    """用户主动触发的浏览器深度验证结果；失败时 updated=False 且保留原状态。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    item: JobExplorationItem
+    updated: bool
+    message: str = ""
 
 
 class MatchExcludedJob(BaseModel):

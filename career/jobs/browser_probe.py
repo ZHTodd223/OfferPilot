@@ -46,6 +46,7 @@ BROWSER_EXECUTABLE_ENV = "OFFERPILOT_BROWSER_EXECUTABLE"
 _BLOCKED_RESOURCE_TYPES = frozenset({"image", "font", "media"})
 _CLEANUP_RESERVE_S = 0.35
 _RETURN_GRACE_S = 0.25
+BROWSER_IDLE_CLOSE_SECONDS = 120.0
 # 单个页面最多等待渲染信号的时间，避免慢页面长期占用并发槽位导致整批超预算。
 MAX_TARGET_SECONDS = 3.4
 _LAUNCH_ARGS = (
@@ -194,6 +195,11 @@ def _load_playwright() -> Callable[[], Any] | None:
     except Exception:
         return None
     return async_playwright
+
+
+def playwright_available() -> bool:
+    """只读检查可选 Playwright 依赖是否可导入；不在检查时启动浏览器。"""
+    return _load_playwright() is not None
 
 
 def _find_browser_executable() -> str | None:
@@ -562,6 +568,56 @@ class _BrowserManager:
         self._playwright: Any = None
         self._browser: Any = None
         self._ever_launched = False
+        self._idle_lock = threading.Lock()
+        self._activity = 0
+        self._idle_timer: threading.Timer | None = None
+
+    def note_use(self) -> int:
+        """标记一次显式请求开始并取消旧的空闲关闭计时。"""
+        with self._idle_lock:
+            self._activity += 1
+            timer = self._idle_timer
+            self._idle_timer = None
+            if timer is not None:
+                timer.cancel()
+            return self._activity
+
+    def cancel_idle_timer(self) -> None:
+        with self._idle_lock:
+            timer = self._idle_timer
+            self._idle_timer = None
+            if timer is not None:
+                timer.cancel()
+
+    def schedule_idle_close(self, activity: int, delay_s: float) -> None:
+        """本次验证结束后延迟释放浏览器；若期间有新的验证则保持复用。"""
+        with self._idle_lock:
+            if activity != self._activity or self._browser is None:
+                return
+            timer = threading.Timer(delay_s, self._idle_close, args=(activity,))
+            timer.daemon = True
+            self._idle_timer = timer
+            timer.start()
+
+    def _idle_close(self, activity: int) -> None:
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            return
+        try:
+            asyncio.run_coroutine_threadsafe(self._close_if_idle(activity), loop)
+        except Exception:
+            pass
+
+    async def _close_if_idle(self, activity: int) -> None:
+        if self._launch_lock is None:
+            return
+        async with self._launch_lock:
+            with self._idle_lock:
+                if activity != self._activity:
+                    return
+                self._idle_timer = None
+            await self._close_browser_only()
+            await self._stop_playwright()
 
     def _run_loop(self, ready: threading.Event) -> None:
         loop = asyncio.new_event_loop()
@@ -716,6 +772,7 @@ def _shutdown_browser_probe() -> None:
         _MANAGER = None
     if manager is None:
         return
+    manager.cancel_idle_timer()
     try:
         loop = manager._loop
         if loop is not None and loop.is_running():
@@ -727,6 +784,11 @@ def _shutdown_browser_probe() -> None:
     except Exception:
         pass
     manager.stop_loop()
+
+
+def shutdown_browser_probe() -> None:
+    """供 FastAPI 生命周期与测试显式释放浏览器线程、实例和空闲计时器。"""
+    _shutdown_browser_probe()
 
 
 atexit.register(_shutdown_browser_probe)
@@ -1171,6 +1233,7 @@ def probe_browser_jobs(
     reserve_s = min(_CLEANUP_RESERVE_S, max(budget_s * 0.2, 0.05))
     work_deadline = deadline - reserve_s
     manager = _get_manager()
+    activity = manager.note_use()
     raw_results: dict[str, dict[str, str]] | None = None
     raw_stats: dict[str, Any] = {}
     future: Any = None
@@ -1227,4 +1290,5 @@ def probe_browser_jobs(
         len(accepted),
         closed_count,
     )
+    manager.schedule_idle_close(activity, BROWSER_IDLE_CLOSE_SECONDS)
     return results

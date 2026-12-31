@@ -193,6 +193,59 @@ def _map_failure(kind: str) -> dict[str, str]:
     return lp._result(*values)
 
 
+def _eligible_entry(job: Job, allowed_hosts: frozenset[str]) -> _Entry | None:
+    """返回可安全探测的平台岗位条目；不支持、未在白名单或链接不合格时为 None。"""
+    target = lp._check_target(job, allowed_hosts)
+    if target is None:
+        return None
+    adapter = _select_adapter(job, target.url)
+    if adapter is None:
+        return None
+    try:
+        request = adapter.build_request(job, target.url)
+    except Exception:
+        request = None
+    if request is None or not isinstance(request, PlatformRequest):
+        return None
+    # 平台请求只能使用白名单主机与固定 HTTPS 默认端口。
+    try:
+        request_parts = urlsplit(request.url)
+        request_host = (request_parts.hostname or "").lower()
+    except ValueError:
+        return None
+    if (
+        request_parts.scheme != "https"
+        or request_parts.port not in (None, 443)
+        or request_parts.username is not None
+        or request_parts.password is not None
+        or request_host != target.host
+        or not lp._valid_hostname(request_host)
+    ):
+        return None
+    return _Entry(
+        job=job,
+        identity=job.identity,
+        host=target.host,
+        adapter=adapter,
+        request=request,
+    )
+
+
+def supported_jobs(jobs: list[Job]) -> list[Job]:
+    """只做本地资格判断，不发起网络请求；供统一调度区分平台与通用 HTTP 岗位。"""
+    allowed_hosts = lp._allowed_hosts()
+    selected: list[Job] = []
+    seen: set[str] = set()
+    for job in jobs:
+        identity = job.identity
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if _eligible_entry(job, allowed_hosts) is not None:
+            selected.append(job)
+    return selected
+
+
 def _apply_outcome(task: _Task, outcome: PlatformFetchOutcome, results: dict[str, dict[str, str]]) -> None:
     if outcome.kind != "ok":
         mapped = _map_failure(outcome.kind)
@@ -324,45 +377,11 @@ def probe_platform_jobs(
         if identity in seen_identities:
             continue
         seen_identities.add(identity)
-        target = lp._check_target(job, allowed_hosts)
-        if target is None:
+        entry = _eligible_entry(job, allowed_hosts)
+        if entry is None:
             results[identity] = lp._skipped()
-            continue
-        adapter = _select_adapter(job, target.url)
-        if adapter is None:
-            results[identity] = lp._skipped()
-            continue
-        try:
-            request = adapter.build_request(job, target.url)
-        except Exception:
-            request = None
-        if request is None or not isinstance(request, PlatformRequest):
-            results[identity] = lp._skipped()
-            continue
-        # 平台请求只能使用白名单主机与固定 HTTPS 默认端口。
-        try:
-            request_parts = urlsplit(request.url)
-            request_host = (request_parts.hostname or "").lower()
-        except ValueError:
-            results[identity] = lp._skipped()
-            continue
-        if (
-            request_parts.scheme != "https"
-            or request_parts.port not in (None, 443)
-            or request_parts.username is not None
-            or request_parts.password is not None
-            or request_host != target.host
-            or not lp._valid_hostname(request_host)
-        ):
-            results[identity] = lp._skipped()
-            continue
-        eligible.append(_Entry(
-            job=job,
-            identity=identity,
-            host=target.host,
-            adapter=adapter,
-            request=request,
-        ))
+        else:
+            eligible.append(entry)
 
     if not eligible:
         return results

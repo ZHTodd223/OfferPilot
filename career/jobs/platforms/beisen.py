@@ -208,8 +208,10 @@ def _interpret_api(request: pp.PlatformRequest, text: str) -> dict[str, str]:
     if status_value == 2:
         return lp._result("closed", "reachable", "page_closed")
     if status_value == 1:
-        # 明确识别为开放岗位，但任务要求不能将其判断为在招，仅标记不可核实。
-        return lp._unverified()
+        # 只有响应明确返回且匹配目标岗位 ID 时，才允许显示“来源显示在招”。
+        if not target_ids or job_ad_id.lower() not in target_ids:
+            return lp._unverified()
+        return lp._result("open", "reachable", "source_open")
     return lp._probe_error()
 
 

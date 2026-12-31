@@ -12,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from career.api.app import create_app
 from career.business_services import build_business_services
+from career.jobs import availability
 from career.jobs.exploration_models import (
     JobExplorationMatchRequest,
     JobExplorationSearchRequest,
@@ -345,6 +346,52 @@ class JobExplorationApiTests(unittest.TestCase):
             "snapshot_hash": "0" * 64,
         })
         self.assertEqual(forged.status_code, 404)
+
+    def test_browser_verification_endpoint_accepts_only_trusted_reference(self):
+        job = make_job(
+            source_job_id="browser-api-1",
+            source_url="https://final.example.invalid/jobs/browser-api-1",
+            deadline=date(2099, 1, 1),
+        )
+        item = self.registry.record_jobs(
+            [job], origin="search", source_label="Job Radar", snapshot_kind="historical_snapshot",
+        )[0]
+        payload = {"job_identity": job.identity, "snapshot_hash": item.snapshot_hash}
+        closed = {"state": "closed", "link": "reachable", "reason": "page_closed"}
+        with patch.dict(os.environ, {
+            "OFFERPILOT_JOB_CHECK": "online",
+            "OFFERPILOT_JOB_BROWSER_ENABLED": "1",
+        }, clear=False):
+            with patch.object(availability, "assess_jobs", return_value={job.identity: closed}):
+                ok = self.client.post("/api/jobs/availability/browser", json=payload)
+                extra_url = self.client.post(
+                    "/api/jobs/availability/browser",
+                    json={**payload, "source_url": "https://evil.example/arbitrary"},
+                )
+                stale = self.client.post(
+                    "/api/jobs/availability/browser",
+                    json={**payload, "snapshot_hash": "0" * 64},
+                )
+                missing = self.client.post(
+                    "/api/jobs/availability/browser",
+                    json={"job_identity": "job_radar:missing", "snapshot_hash": item.snapshot_hash},
+                )
+        self.assertEqual(ok.status_code, 200)
+        body = ok.json()
+        self.assertTrue(body["updated"])
+        self.assertEqual(body["item"]["availability_state"], "closed")
+        self.assertEqual(body["item"]["job"]["source_url"], job.source_url)
+        self.assertEqual(extra_url.status_code, 422)
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(missing.status_code, 404)
+        with patch.dict(os.environ, {
+            "OFFERPILOT_JOB_CHECK": "online",
+            "OFFERPILOT_JOB_BROWSER_ENABLED": "0",
+        }, clear=False):
+            disabled = self.client.post("/api/jobs/availability/browser", json=payload)
+        self.assertEqual(disabled.status_code, 400)
+        self.assertEqual(disabled.json()["detail"]["code"], "job_exploration_invalid_request")
+        self.assertIn("OFFERPILOT_JOB_BROWSER_ENABLED", disabled.json()["detail"]["message"])
 
 
 if __name__ == "__main__":

@@ -110,6 +110,7 @@ SESSION_CONFIG_KEY = "careerflow_session_id"
 JOB_CHECK_STATE_LABELS = {
     "closed": "已关闭",
     "expired": "已过期",
+    "open": "来源显示在招",
     "suspect": "链接异常、待核实",
     "unknown": "在招情况未核实",
 }
@@ -124,6 +125,7 @@ JOB_CHECK_LINK_LABELS = {
 }
 JOB_CHECK_REASON_LABELS = {
     "source_closed": "来源标记已关闭",
+    "source_open": "来源显示开放招聘",
     "deadline_passed": "已过截止日期",
     "no_url": "缺少来源链接",
     "unverified": "未核实",
@@ -508,7 +510,7 @@ def _search_job_check_notes(jobs: list[Job], *, day: date) -> tuple[str, str]:
         details.append(f"{job.identity} {_job_check_label(entry)}")
     parts = [
         f"{JOB_CHECK_STATE_LABELS[state]} {counts[state]} 个"
-        for state in ("closed", "expired", "suspect", "unknown")
+        for state in ("closed", "expired", "open", "suspect", "unknown")
         if counts[state]
     ]
     summary = (

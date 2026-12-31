@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 右侧岗位详情：压缩固定头部，突出匹配结论与逐项证据，所有枚举转中文用户文案。 */
 import { computed } from "vue";
-import { Bookmark, ExternalLink, Sparkles, FileText, ShieldAlert } from "lucide-vue-next";
+import { Bookmark, ExternalLink, Sparkles, FileText, ShieldAlert, RefreshCw } from "lucide-vue-next";
 import { Button } from "@/components/ui/button";
 import {
   availabilityMeta,
@@ -24,12 +24,14 @@ const props = defineProps<{
   match: JobMatchItem | null;
   favorite: boolean;
   busy: boolean;
+  verifying: boolean;
   isMock: boolean;
 }>();
 const emit = defineEmits<{
   "toggle-favorite": [];
   "ai-analysis": [];
   "prepare-materials": [];
+  "deep-verify": [];
 }>();
 
 const salary = computed(() => props.item ? displaySalary(props.item.job) : null);
@@ -178,7 +180,18 @@ function displayCriterionRequirement(criterion: CriterionResult): string {
           <Sparkles :size="12" class="mr-1" />AI 深度分析
         </Button>
         <Button variant="outline" size="sm" class="!h-8 !text-[11px]" :disabled="busy || !item.trusted || closedForAi" @click="emit('prepare-materials')">准备投递材料</Button>
-        <span class="ml-auto text-[10px] text-[#9AA0B4]">{{ closedForAi ? "已关闭或过期岗位不进入 AI 分析，仍可查看详情与保留收藏" : isMock ? "Mock 合成岗位" : "跳转助手后需用户主动发送并授权" }}</span>
+        <Button
+          v-if="item.job.source === 'job_radar' && item.job.source_url"
+          variant="outline"
+          size="sm"
+          class="!h-8 !text-[11px]"
+          :disabled="busy || verifying || !item.trusted || closedForAi || isMock"
+          data-testid="job-browser-verify"
+          @click="emit('deep-verify')"
+        >
+          <RefreshCw :size="12" class="mr-1" :class="verifying ? 'animate-spin' : ''" />{{ verifying ? "深度验证中..." : "浏览器深度验证" }}
+        </Button>
+        <span class="ml-auto text-[10px] text-[#9AA0B4]">{{ closedForAi ? "已关闭或过期岗位不进入 AI 分析，仍可查看详情与保留收藏" : isMock ? "Mock 合成岗位" : "深度验证需用户主动触发；跳转助手后仍需主动发送并授权" }}</span>
       </div>
     </template>
   </section>

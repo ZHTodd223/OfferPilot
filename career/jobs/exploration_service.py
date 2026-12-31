@@ -26,6 +26,7 @@ from career.jobs.exploration_errors import (
 from career.jobs.exploration_models import (
     MATCH_CATEGORY_LABELS,
     SOURCE_LABELS,
+    JobBrowserVerificationResponse,
     JobExplorationItem,
     JobExplorationMatchRequest,
     JobExplorationSearchRequest,
@@ -49,6 +50,7 @@ from career.jobs.manual_job_models import ImportRecord
 from career.jobs.manual_job_service import ManualJobService
 from career.jobs.models import Job, JobFreshness, JobQuery, JobSearchStatus
 from career.jobs.service import JobService
+from career.jobs.validation_cache import DETECTION_METHOD_BROWSER
 from career.matching.models import CriterionKind, MatchVerdict
 from career.matching.service import MatchingService
 from career.schemas import ConfirmedResume
@@ -76,10 +78,10 @@ JOB_CHECK_ENV = availability.JOB_CHECK_ENV
 JOB_CHECK_MODES = availability.JOB_CHECK_MODES
 job_check_mode = availability.job_check_mode
 JOB_CHECK_EXCLUDED_STATES = frozenset({"closed", "expired"})
-AVAILABILITY_STATES = frozenset({"closed", "expired", "suspect", "unknown"})
+AVAILABILITY_STATES = frozenset({"closed", "expired", "open", "suspect", "unknown"})
 AVAILABILITY_LINKS = frozenset({"missing", "unchecked", "reachable", "broken", "restricted", "error"})
 AVAILABILITY_REASONS = frozenset({
-    "source_closed", "deadline_passed", "no_url", "unverified", "probe_error",
+    "source_closed", "source_open", "deadline_passed", "no_url", "unverified", "probe_error",
     "page_closed", "http_404", "http_410", "restricted", "skipped",
 })
 
@@ -120,6 +122,31 @@ def _apply_availability(item: JobExplorationItem, entry: dict[str, str | None] |
     item.availability_state = entry["state"]
     item.availability_reason = entry["reason"]
     item.availability_link = entry["link"]
+
+
+def _browser_probe_available() -> bool:
+    try:
+        from career.jobs import browser_probe
+
+        return bool(browser_probe.playwright_available())
+    except Exception:
+        return False
+
+
+def _browser_verification_message(entry: dict[str, str]) -> str:
+    state = entry["state"]
+    reason = entry["reason"]
+    if state == "closed":
+        return "浏览器深度验证完成：当前证据显示该岗位已关闭。"
+    if state == "open":
+        return "当前仍有效的来源证据显示岗位开放（来源显示在招，不代表已确认可投递）。"
+    if state == "suspect":
+        return "浏览器深度验证完成：岗位链接返回 404/410，已标记为原链接异常；不会仅凭此推断停招。"
+    if state == "expired":
+        return "该岗位已超过截止日期，无需浏览器深度验证。"
+    if reason == "restricted":
+        return "浏览器深度验证完成：页面需要登录或访问受限，未能判断招聘状态。"
+    return "浏览器深度验证完成：页面可访问，但未发现明确停招信息，招聘状态仍需核实。"
 
 
 def _default_registry_path() -> Path:
@@ -782,6 +809,62 @@ class JobExplorationService:
             self.registry.to_item(record, source_status="saved")
             for record in self.registry.list_records(limit=limit)
         ]
+
+    def verify_job_browser(self, ref: JobReference) -> JobBrowserVerificationResponse:
+        """用户明确触发后，仅对服务端可信岗位做一次浏览器深度验证。"""
+        if job_check_mode() != availability.JOB_CHECK_ONLINE:
+            raise JobExplorationInvalidRequestError(
+                "浏览器深度验证需要先将 OFFERPILOT_JOB_CHECK 设为 online。"
+            )
+        if not availability.job_browser_enabled():
+            raise JobExplorationInvalidRequestError(
+                "浏览器深度验证未启用；请在启动后端前设置 OFFERPILOT_JOB_BROWSER_ENABLED=1。"
+            )
+        record = self.registry.require(ref.job_identity, ref.snapshot_hash)
+        job = record.job
+        if job.source != availability.JOB_RADAR_SOURCE or not isinstance(job.source_url, str) or not job.source_url.strip():
+            raise JobExplorationInvalidRequestError(
+                "仅带原始来源链接的 Job Radar 岗位支持浏览器深度验证。"
+            )
+        item = self.registry.to_item(record)
+        local_entry = _availability_entry(availability.evaluate_local(job, today=self._today()))
+        if local_entry is not None and local_entry["state"] in JOB_CHECK_EXCLUDED_STATES:
+            _apply_availability(item, local_entry)
+            message = "该岗位已在本地规则中判定为来源关闭或已过期，无需浏览器深度验证。"
+            item.source_message = message
+            return JobBrowserVerificationResponse(item=item, updated=False, message=message)
+
+        assessments = None
+        try:
+            assessments = availability.assess_jobs(
+                [job],
+                today=self._today(),
+                online=True,
+                detection_method=DETECTION_METHOD_BROWSER,
+                force_refresh=True,
+            )
+        except Exception as error:  # noqa: BLE001 - 浏览器失败不能影响主业务
+            logger.warning("job_browser_verification_failed category=%s", type(error).__name__)
+        entry = _availability_entry(assessments.get(record.identity)) if isinstance(assessments, dict) else None
+        if entry is None or (entry["state"] == "unknown" and entry["reason"] in {"probe_error", "skipped"}):
+            if local_entry is not None:
+                _apply_availability(item, local_entry)
+            if entry is None or entry["reason"] == "probe_error":
+                message = "浏览器深度验证失败或结果异常，已保留原有状态与可用缓存；可稍后重试。"
+            elif not _browser_probe_available():
+                message = "未安装 Playwright 可选依赖，本次未执行浏览器深度验证；主应用功能不受影响。"
+            else:
+                message = (
+                    "浏览器深度验证未执行：未找到可用浏览器、岗位链接不在精确域名白名单内"
+                    "或未满足网络限制；已保留原有状态。"
+                )
+            item.source_message = message
+            return JobBrowserVerificationResponse(item=item, updated=False, message=message)
+
+        _apply_availability(item, entry)
+        message = _browser_verification_message(entry)
+        item.source_message = message
+        return JobBrowserVerificationResponse(item=item, updated=True, message=message)
 
     def match_batch(self, payload: JobExplorationMatchRequest) -> MatchBatchResponse:
         """用户主动确认后对明确范围内的服务端可信岗位做确定性规则匹配与稳定排序。"""

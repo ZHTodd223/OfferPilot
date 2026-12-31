@@ -21,7 +21,7 @@ from career.jobs.models import Job
 logger = logging.getLogger(__name__)
 
 DEFAULT_CAPACITY = 2000
-CACHE_RULE_VERSION = "job-validation-v1"
+CACHE_RULE_VERSION = "job-validation-v2"
 DETECTION_METHOD_STATIC_HTTP = "static_http"
 DETECTION_METHOD_BROWSER = "browser"
 DETECTION_METHOD_PLATFORM = "platform"
@@ -30,6 +30,28 @@ TTL_PAGE_CLOSED = 6 * 60 * 60
 TTL_HTTP_GONE = 30 * 60
 TTL_NETWORK_ERROR = 5 * 60
 TTL_UNDECIDABLE = 15 * 60
+TTL_SOURCE_OPEN = 10 * 60
+
+_EVIDENCE_STRENGTH = {
+    "closed": 4,
+    "open": 3,
+    "suspect": 2,
+    "unknown": 1,
+}
+
+
+def probe_result_strength(result: Mapping[str, str] | None) -> int:
+    """返回结果证据强度；未知结构按 0 处理，供缓存读写保留强证据。"""
+    if not isinstance(result, Mapping):
+        return 0
+    return _EVIDENCE_STRENGTH.get(str(result.get("state") or ""), 0)
+
+
+def is_conclusive_probe_result(result: Mapping[str, str] | None) -> bool:
+    """明确结论（关闭/来源开放/链接异常）可跨探测方法复用，弱提示不可阻断其他方法。"""
+    if not isinstance(result, Mapping):
+        return False
+    return result.get("state") in {"closed", "open", "suspect"}
 
 
 @dataclass(frozen=True)
@@ -98,6 +120,8 @@ def ttl_for_probe_result(result: Mapping[str, str]) -> int:
         return 0
     if state == "closed" and reason == "page_closed":
         return TTL_PAGE_CLOSED
+    if state == "open" and reason == "source_open":
+        return TTL_SOURCE_OPEN
     if state == "suspect" and reason in {"http_404", "http_410"}:
         return TTL_HTTP_GONE
     if state == "unknown" and reason == "probe_error":
@@ -142,10 +166,12 @@ class FlightToken:
             return None
         return dict(self._flight.result)
 
-    def finish(self, value: Mapping[str, str] | None, ttl_seconds: float) -> None:
+    def finish(
+        self, value: Mapping[str, str] | None, ttl_seconds: float
+    ) -> dict[str, str] | None:
         if not self.leader:
-            return
-        self._cache._finish(self._key, self._flight, value, ttl_seconds)
+            return None
+        return self._cache._finish(self._key, self._flight, value, ttl_seconds)
 
 
 class ValidationCache:
@@ -221,15 +247,16 @@ class ValidationCache:
             self._entries.pop(key, None)
 
     def acquire(
-        self, key: ValidationCacheKey
+        self, key: ValidationCacheKey, *, ignore_cached: bool = False
     ) -> tuple[dict[str, str] | None, FlightToken | None]:
-        """返回 (缓存命中, 并发凭证)；未命中且无并发验证时由当前调用者担任 leader。"""
+        """返回 (缓存命中, 并发凭证)；ignore_cached 用于用户主动重新验证。"""
         if not self.enabled:
             return None, None
         with self._lock:
-            cached = self._get_locked(key)
-            if cached is not None:
-                return cached, None
+            if not ignore_cached:
+                cached = self._get_locked(key)
+                if cached is not None:
+                    return cached, None
             existing = self._inflight.get(key)
             if existing is not None:
                 return None, FlightToken(self, key, existing, leader=False)
@@ -243,15 +270,26 @@ class ValidationCache:
         flight: _Flight,
         value: Mapping[str, str] | None,
         ttl_seconds: float,
-    ) -> None:
+    ) -> dict[str, str] | None:
         with self._lock:
             if self._inflight.get(key) is not flight:
-                return
+                return None
             result = dict(value) if isinstance(value, Mapping) else None
+            existing = self._get_locked(key)
+            if (
+                result is not None
+                and existing is not None
+                and probe_result_strength(existing) > probe_result_strength(result)
+            ):
+                # 仍在有效期内的强证据优先，弱结果只唤醒等待者，不覆盖缓存。
+                result = existing
+                store = False
+            else:
+                store = result is not None
             flight.result = result
             self._inflight.pop(key, None)
             try:
-                if result is not None:
+                if result is not None and store:
                     self.set(key, result, ttl_seconds)
             except Exception as error:  # noqa: BLE001 - 缓存写入失败不能影响验证结果
                 logger.warning(
@@ -259,6 +297,7 @@ class ValidationCache:
                 )
             finally:
                 flight.event.set()
+            return dict(result) if result is not None else None
 
     def clear(self) -> None:
         with self._lock:

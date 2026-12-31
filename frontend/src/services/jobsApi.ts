@@ -1,6 +1,7 @@
 /** 岗位探索真实 REST 客户端；请求体只含筛选条件、引用键与严格布尔授权。 */
 import type {
   ActiveResumeInfo,
+  JobBrowserVerificationResponse,
   JobItem,
   JobQueryState,
   JobSearchResponse,
@@ -121,6 +122,15 @@ export const jobsApi = {
   },
   async getMatchBatch(batchId: string): Promise<MatchBatchResponse> {
     return requestJson<MatchBatchResponse>(`/api/jobs/match/${encodeURIComponent(batchId)}`);
+  },
+  async verifyJobBrowser(item: JobItem): Promise<JobBrowserVerificationResponse> {
+    if (!item.trusted || !item.snapshot_hash) {
+      throw new JobsApiError(409, "job_trust_required", "该岗位缺少可信来源记录，请重新搜索或人工核验导入后再验证。");
+    }
+    return requestJson<JobBrowserVerificationResponse>("/api/jobs/availability/browser", {
+      method: "POST",
+      body: JSON.stringify({ job_identity: jobIdentity(item), snapshot_hash: item.snapshot_hash }),
+    });
   },
   async prepareImport(payload: {
     raw_text: string;

@@ -4,7 +4,7 @@ export type JobSourceKey = "job_radar" | "offerdao";
 export type MatchCategory = "condition_match" | "needs_review" | "hard_mismatch" | "unmatched";
 export type SortMode = "match_priority" | "original";
 export type ResultTab = "search" | "favorites";
-export type JobAvailabilityState = "closed" | "expired" | "suspect" | "unknown";
+export type JobAvailabilityState = "closed" | "expired" | "open" | "suspect" | "unknown";
 export type JobAvailabilityLink = "missing" | "unchecked" | "reachable" | "broken" | "restricted" | "error";
 
 export interface Job {
@@ -161,6 +161,12 @@ export interface TrustedJobHandoffResponse {
   message: string;
 }
 
+export interface JobBrowserVerificationResponse {
+  item: JobItem;
+  updated: boolean;
+  message: string;
+}
+
 export interface JobQueryState {
   keyword: string;
   cities: string[];
@@ -221,6 +227,7 @@ export interface JobExplorationController {
   toggleFavorite: (item: JobItem) => Promise<boolean>;
   favoriteIdentities: () => Set<string>;
   matchBatch: (scope: ResultTab, items: JobItem[], confirmed: boolean) => Promise<MatchBatchResponse | null>;
+  verifyJobBrowser: (item: JobItem) => Promise<JobBrowserVerificationResponse | null>;
   prepareImport: (payload: { raw_text: string; title: string; company: string; origin: string; source_url: string }) => Promise<ManualImportRecord | null>;
   extractImport: (recordId: string, consented: boolean, expectedRevision: number) => Promise<ManualImportRecord | null>;
   saveLocalDraft: (recordId: string, draft: ManualDraftPayload, expectedRevision: number) => Promise<ManualImportRecord | null>;

@@ -50,8 +50,8 @@ export interface AvailabilityMeta {
 }
 
 /**
- * 岗位有效性提示只表达“已关闭/已过期/链接异常/待核实/无原始链接”，
- * 当前检测器没有确认在招的能力，禁止生成“已验证在招/确认可投递”等文案。
+ * 岗位有效性提示只表达来源证据：已关闭/已过期/来源显示在招/链接异常/待核实/无原始链接。
+ * 来源显示在招不等于确认可投递，禁止生成“已验证可投递”等文案。
  */
 export function availabilityMeta(
   item: Pick<JobItem, "availability_state" | "availability_reason" | "availability_link">,
@@ -68,6 +68,12 @@ export function availabilityMeta(
         label: "已超过截止日期",
         className: "border-[#F3D9B1] bg-[#FFF8EC] text-[#B26A16]",
         closed: true,
+      };
+    case "open":
+      return {
+        label: "来源显示在招",
+        className: "border-[#BDE8D4] bg-[#EDFBF4] text-[#16855A]",
+        closed: false,
       };
     case "suspect":
       return {
