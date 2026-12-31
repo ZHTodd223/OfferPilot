@@ -182,6 +182,9 @@ EMPTY_SHELL_PAGE = "<html><body></body></html>"
 
 def resolve_http_response(url: str) -> tuple[int, str]:
     path = urlsplit(url).path
+    if path == "/J1":
+        # 本地 CLOSED 会进入在线复检；空壳页没有明确开放证据，必须保留关闭。
+        return 200, EMPTY_SHELL_PAGE
     if path == "/J3":
         return 200, CLOSED_PAGE
     if path == "/J4":
@@ -269,7 +272,7 @@ class DayJobIntegrationTests(unittest.TestCase):
             + [job.identity for job in self.offerdao.jobs],
         )
         self.assertEqual(len(identities), 7)
-        self.assertIn("本地招聘状态初筛", search_result["summary"])
+        self.assertIn("招聘状态提示", search_result["summary"])
 
         # off 对照：全部 7 条按原行为进入匹配器。
         matching = RecordingMatching()
@@ -300,7 +303,8 @@ class DayJobIntegrationTests(unittest.TestCase):
         self.assertEqual(local_result["data"]["skipped_count"], 2)
         self.assertEqual(local_result["data"]["requested_count"], 7)
 
-        # online：真实调用 A，A 调用 B；B 只收到 J3、J4、J7。
+        # online：真实调用 A，A 调用 B；本地 CLOSED 的 J1 也会复检，
+        # 但空壳页无明确开放证据仍保留关闭。
         requests_log = []
         with patch.dict(os.environ, {JOB_CHECK_ENV: "online"}, clear=False):
             with fake_http_transport(requests_log):
@@ -308,9 +312,9 @@ class DayJobIntegrationTests(unittest.TestCase):
         self.assertEqual(online_result["status"], ToolStatus.OK.value)
         self.assertEqual(
             sorted(urlsplit(url).path for url in requests_log),
-            ["/J3", "/J4", "/J7"],
+            ["/J1", "/J3", "/J4", "/J7"],
         )
-        # J5/J6 为 OfferDao，不联网；J1/J2 已排除也不联网。
+        # J5/J6 为 OfferDao，不联网；J2 明确过期，不联网。
         self.assertNotIn("offerdao", " ".join(requests_log))
 
         self.assertEqual(

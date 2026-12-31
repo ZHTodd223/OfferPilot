@@ -138,6 +138,10 @@ def interpret_ok(
             return lp._unverified()
         if str(actual_post_id).strip() != expected_post_id:
             return lp._probe_error()
+        # state=200 只是接口成功；canDelivery 必须是严格布尔 True 才是岗位级
+        # 开放证据。False/缺失/字符串/数字等一律保持未核实，不推断停招。
+        if data.get("canDelivery") is not True:
+            return lp._unverified()
         return lp._result("open", "reachable", "source_open")
 
     if state_value == "500":

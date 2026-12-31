@@ -21,7 +21,7 @@ from career.jobs.models import Job
 logger = logging.getLogger(__name__)
 
 DEFAULT_CAPACITY = 2000
-CACHE_RULE_VERSION = "job-validation-v2"
+CACHE_RULE_VERSION = "job-validation-v3"
 DETECTION_METHOD_STATIC_HTTP = "static_http"
 DETECTION_METHOD_BROWSER = "browser"
 DETECTION_METHOD_PLATFORM = "platform"
@@ -135,12 +135,15 @@ def ttl_for_probe_result(result: Mapping[str, str]) -> int:
 class _Entry:
     value: dict[str, str]
     expires_at: float
+    stored_at: float = 0.0
+    version: int = 0
 
 
 @dataclass
 class _Flight:
     result: dict[str, str] | None = None
     event: threading.Event = field(default_factory=threading.Event)
+    version: int = 0
 
 
 class FlightToken:
@@ -173,6 +176,12 @@ class FlightToken:
             return None
         return self._cache._finish(self._key, self._flight, value, ttl_seconds)
 
+    def abort(self) -> None:
+        """唤醒等待者并释放当前 flight，不写入或覆盖缓存。"""
+        if not self.leader:
+            return
+        self._cache._abort(self._key, self._flight)
+
 
 class ValidationCache:
     """线程安全的进程内 LRU + TTL 缓存，并为相同键提供并发去重。"""
@@ -192,13 +201,18 @@ class ValidationCache:
         self._lock = threading.RLock()
         self._entries: OrderedDict[ValidationCacheKey, _Entry] = OrderedDict()
         self._inflight: dict[ValidationCacheKey, _Flight] = {}
+        self._next_version = 0
 
     def _purge_expired_locked(self, now: float) -> None:
         expired = [key for key, entry in self._entries.items() if entry.expires_at <= now]
         for key in expired:
             del self._entries[key]
 
-    def _get_locked(self, key: ValidationCacheKey) -> dict[str, str] | None:
+    def _next_version_locked(self) -> int:
+        self._next_version += 1
+        return self._next_version
+
+    def _get_entry_locked(self, key: ValidationCacheKey) -> _Entry | None:
         entry = self._entries.get(key)
         if entry is None:
             return None
@@ -206,13 +220,29 @@ class ValidationCache:
             del self._entries[key]
             return None
         self._entries.move_to_end(key)
-        return dict(entry.value)
+        return entry
+
+    def _get_locked(self, key: ValidationCacheKey) -> dict[str, str] | None:
+        entry = self._get_entry_locked(key)
+        return dict(entry.value) if entry is not None else None
 
     def get(self, key: ValidationCacheKey) -> dict[str, str] | None:
         if not self.enabled:
             return None
         with self._lock:
             return self._get_locked(key)
+
+    def get_with_time(
+        self, key: ValidationCacheKey
+    ) -> tuple[dict[str, str], float] | None:
+        """返回缓存值及写入时间，供跨检测方法按最新强证据选择。"""
+        if not self.enabled:
+            return None
+        with self._lock:
+            entry = self._get_entry_locked(key)
+            if entry is None:
+                return None
+            return dict(entry.value), entry.stored_at
 
     def set(
         self,
@@ -233,36 +263,73 @@ class ValidationCache:
             return
         stored = dict(value)
         with self._lock:
-            now = self._clock()
-            if len(self._entries) >= self._capacity:
-                self._purge_expired_locked(now)
-            if key in self._entries:
-                del self._entries[key]
-            self._entries[key] = _Entry(stored, now + float(ttl_seconds))
-            while len(self._entries) > self._capacity:
-                self._entries.popitem(last=False)
+            self._set_locked(
+                key,
+                stored,
+                float(ttl_seconds),
+                version=self._next_version_locked(),
+            )
+
+    def _set_locked(
+        self,
+        key: ValidationCacheKey,
+        value: Mapping[str, str],
+        ttl_seconds: float,
+        *,
+        version: int,
+    ) -> None:
+        if ttl_seconds <= 0:
+            return
+        now = self._clock()
+        if len(self._entries) >= self._capacity:
+            self._purge_expired_locked(now)
+        if key in self._entries:
+            del self._entries[key]
+        self._entries[key] = _Entry(
+            dict(value),
+            now + ttl_seconds,
+            stored_at=now,
+            version=version,
+        )
+        while len(self._entries) > self._capacity:
+            self._entries.popitem(last=False)
 
     def discard(self, key: ValidationCacheKey) -> None:
         with self._lock:
             self._entries.pop(key, None)
 
     def acquire(
-        self, key: ValidationCacheKey, *, ignore_cached: bool = False
+        self,
+        key: ValidationCacheKey,
+        *,
+        ignore_cached: bool = False,
+        supersede: bool = False,
     ) -> tuple[dict[str, str] | None, FlightToken | None]:
-        """返回 (缓存命中, 并发凭证)；ignore_cached 用于用户主动重新验证。"""
+        """返回 (缓存命中, 并发凭证)。
+
+        ignore_cached 绕过旧缓存但默认加入进行中的同键请求；supersede 用于用户
+        主动强制刷新，开启新的 flight 版本并使旧 flight 晚到的结果不再写缓存。
+        """
         if not self.enabled:
             return None, None
         with self._lock:
+            existing_flight = self._inflight.get(key)
+            if existing_flight is not None and not (ignore_cached and supersede):
+                return None, FlightToken(self, key, existing_flight, leader=False)
             if not ignore_cached:
                 cached = self._get_locked(key)
                 if cached is not None:
                     return cached, None
-            existing = self._inflight.get(key)
-            if existing is not None:
-                return None, FlightToken(self, key, existing, leader=False)
-            flight = _Flight()
+            flight = _Flight(version=self._next_version_locked())
             self._inflight[key] = flight
             return None, FlightToken(self, key, flight, leader=True)
+
+    @staticmethod
+    def _is_strong_business_result(result: Mapping[str, str] | None) -> bool:
+        return isinstance(result, Mapping) and result.get("state") in {
+            "closed",
+            "open",
+        }
 
     def _finish(
         self,
@@ -272,16 +339,21 @@ class ValidationCache:
         ttl_seconds: float,
     ) -> dict[str, str] | None:
         with self._lock:
-            if self._inflight.get(key) is not flight:
-                return None
             result = dict(value) if isinstance(value, Mapping) else None
+            if self._inflight.get(key) is not flight:
+                # 被强制刷新取代或已完成：只唤醒等待者，绝不回写旧结果。
+                if not flight.event.is_set():
+                    flight.result = result
+                    flight.event.set()
+                return dict(result) if result is not None else None
             existing = self._get_locked(key)
             if (
                 result is not None
                 and existing is not None
-                and probe_result_strength(existing) > probe_result_strength(result)
+                and self._is_strong_business_result(existing)
+                and not self._is_strong_business_result(result)
             ):
-                # 仍在有效期内的强证据优先，弱结果只唤醒等待者，不覆盖缓存。
+                # 新弱证据不得清除仍在有效期内的 OPEN/CLOSED 强业务结论。
                 result = existing
                 store = False
             else:
@@ -298,6 +370,14 @@ class ValidationCache:
             finally:
                 flight.event.set()
             return dict(result) if result is not None else None
+
+    def _abort(self, key: ValidationCacheKey, flight: _Flight) -> None:
+        with self._lock:
+            if self._inflight.get(key) is flight:
+                self._inflight.pop(key, None)
+            if not flight.event.is_set():
+                flight.result = None
+                flight.event.set()
 
     def clear(self) -> None:
         with self._lock:

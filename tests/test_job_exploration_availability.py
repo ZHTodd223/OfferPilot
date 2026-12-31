@@ -18,8 +18,10 @@ from career.jobs.exploration_models import (
     JobExplorationMatchRequest,
     JobExplorationSearchRequest,
     JobReference,
+    TrustedJobHandoffRequest,
     job_snapshot_hash,
 )
+from career.jobs.exploration_errors import JobExplorationInvalidRequestError
 from career.jobs.exploration_service import JobExplorationService, TrustedJobRegistry
 from career.jobs.models import (
     Job,
@@ -29,6 +31,10 @@ from career.jobs.models import (
     RecruitType,
 )
 from career.jobs.service import JobService
+from career.jobs.validation_cache import (
+    DETECTION_METHOD_PLATFORM,
+    make_validation_cache_key,
+)
 from career.matching.service import MatchingService
 from career.schemas import ConfirmedResume, EvidenceFact, JobPreferences, ResumeProfile, Skill
 
@@ -130,6 +136,20 @@ def mock_transport(requests_log: list[str], *, error: Exception | None = None) -
         if error is not None:
             raise error
         path = urlsplit(url).path
+        if path.startswith("/wecruit/positionInfo/listPositionDetail/"):
+            return httpx.Response(
+                200,
+                json={
+                    "state": "200",
+                    "data": {
+                        "postId": "hotjob-open-1",
+                        "postName": "开放岗位",
+                        "canDelivery": True,
+                    },
+                },
+            )
+        if path == "/J1":
+            return httpx.Response(200, headers={"content-type": "text/html; charset=utf-8"}, content=EMPTY_PAGE.encode())
         if path == "/J3":
             return httpx.Response(200, headers={"content-type": "text/html; charset=utf-8"}, content=CLOSED_PAGE.encode())
         if path == "/J4":
@@ -159,6 +179,7 @@ class JobExplorationAvailabilityTests(unittest.TestCase):
         jobs: list[Job],
         *,
         matching: MatchingService | None = None,
+        assistant_service=None,
     ) -> JobExplorationService:
         radar = FakeProvider("job_radar", [j for j in jobs if j.source == "job_radar"])
         offerdao = FakeProvider("offerdao", [j for j in jobs if j.source == "offerdao"])
@@ -169,6 +190,7 @@ class JobExplorationAvailabilityTests(unittest.TestCase):
             matching_service=matching or MatchingService(),
             confirmed_resume_provider=lambda: self.resume,
             registry=self.registry,
+            assistant_service=assistant_service,
             today_provider=lambda: TODAY,
         )
 
@@ -364,7 +386,10 @@ class JobExplorationAvailabilityTests(unittest.TestCase):
                         scope="search", job_refs=refs, confirmed=True, as_of=TODAY
                     )
                 )
-        self.assertEqual(sorted(urlsplit(url).path for url in requests_log), ["/J3", "/J4", "/J7"])
+        self.assertEqual(
+            sorted(urlsplit(url).path for url in requests_log),
+            ["/J1", "/J3", "/J4", "/J7"],
+        )
         self.assertEqual(len(result.matches), 4)
         excluded = {item.job_identity: item for item in result.excluded}
         self.assertEqual(excluded["job_radar:J3"].state, "closed")
@@ -446,7 +471,7 @@ class JobExplorationAvailabilityTests(unittest.TestCase):
             self.assertEqual(by_id[identity].availability_reason, "probe_error")
         self.assertEqual(by_id["offerdao:88#0"].availability_reason, "no_url")
 
-    def test_dependency_exception_degrades_without_blocking(self):
+    def test_dependency_exception_still_blocks_closed_and_expired(self):
         jobs = build_day_jobs()
         service = self.build_service(jobs)
         with patch.dict(os.environ, {"OFFERPILOT_JOB_CHECK": "local"}, clear=False):
@@ -462,8 +487,11 @@ class JobExplorationAvailabilityTests(unittest.TestCase):
                     )
                 )
         self.assertTrue(any("暂不可用" in w for w in search.warnings))
-        self.assertEqual(len(result.matches), 7)
-        self.assertEqual(result.excluded, [])
+        self.assertEqual(len(result.matches), 5)
+        self.assertEqual(
+            {item.job_identity for item in result.excluded},
+            {"job_radar:J1", "job_radar:J2"},
+        )
         self.assertTrue(any("暂不可用" in w for w in result.warnings))
 
     def test_snapshot_favorite_and_original_job_unchanged(self):
@@ -525,6 +553,159 @@ class JobExplorationAvailabilityTests(unittest.TestCase):
             self.assertNotIn(
                 unprobed[job.identity].availability_state, ("closed", "expired")
             )
+
+    def test_handoff_blocks_closed_until_cached_open_restores_it(self):
+        class FakeAssistant:
+            def __init__(self):
+                self.set_calls = []
+                self.bind_calls = []
+
+            def set_trusted_jobs(self, session_id, jobs):
+                self.set_calls.append((session_id, jobs))
+                return {"storedCount": len(jobs), "sessionJobCount": len(jobs)}
+
+            def bind_handoff_target(self, *args, **kwargs):
+                self.bind_calls.append((args, kwargs))
+
+        assistant = FakeAssistant()
+        job = make_job(source_job_id="handoff-closed", status=JobStatus.CLOSED)
+        service = self.build_service([job], assistant_service=assistant)
+        with self.env(OFFERPILOT_JOB_CHECK="local"):
+            search = self.search(service)
+        item = search.jobs[0]
+        payload = TrustedJobHandoffRequest(
+            session_id="synthetic-handoff",
+            job_identity=item.job.identity,
+            snapshot_hash=item.snapshot_hash,
+        )
+        with self.env(OFFERPILOT_JOB_CHECK="local"):
+            with self.assertRaises(JobExplorationInvalidRequestError):
+                service.handoff_job(payload)
+        self.assertEqual(assistant.set_calls, [])
+        self.assertEqual(assistant.bind_calls, [])
+
+        availability.get_validation_cache().set(
+            make_validation_cache_key(
+                job, detection_method=DETECTION_METHOD_PLATFORM
+            ),
+            {"state": "open", "link": "reachable", "reason": "source_open"},
+            60,
+        )
+        with self.env(OFFERPILOT_JOB_CHECK="online"):
+            response = service.handoff_job(payload)
+        self.assertEqual(response.job_identity, job.identity)
+        self.assertEqual(len(assistant.set_calls), 1)
+        self.assertEqual(len(assistant.bind_calls), 1)
+
+    def test_favorites_reload_reflects_closed_and_restored_open(self):
+        job = make_job(source_job_id="favorite-closed", status=JobStatus.CLOSED)
+        service = self.build_service([job])
+        with self.env(OFFERPILOT_JOB_CHECK="local"):
+            search = self.search(service)
+            service.add_favorite_by_reference(
+                JobReference(
+                    job_identity=search.jobs[0].job.identity,
+                    snapshot_hash=search.jobs[0].snapshot_hash,
+                )
+            )
+            favorites = service.list_favorites()
+        self.assertEqual(favorites[0].availability_state, "closed")
+        self.assertEqual(favorites[0].availability_reason, "source_closed")
+
+        availability.get_validation_cache().set(
+            make_validation_cache_key(
+                job, detection_method=DETECTION_METHOD_PLATFORM
+            ),
+            {"state": "open", "link": "reachable", "reason": "source_open"},
+            60,
+        )
+        with self.env(OFFERPILOT_JOB_CHECK="online"):
+            refreshed = service.list_favorites()
+        self.assertEqual(refreshed[0].availability_state, "open")
+        self.assertEqual(refreshed[0].availability_reason, "source_open")
+
+    def test_match_batch_invalidates_after_effective_availability_changes(self):
+        job = make_job(source_job_id="batch-reopen", status=JobStatus.CLOSED)
+        service = self.build_service([job])
+        with self.env(OFFERPILOT_JOB_CHECK="online", OFFERPILOT_JOB_HOSTS=HOST):
+            search = self.search(service)
+            requests_log: list[str] = []
+            transport = mock_transport(requests_log)
+            with patch.object(
+                link_probe, "_build_transport", return_value=transport
+            ):
+                batch = self.match(service, search.jobs)
+            self.assertTrue(batch.is_current)
+            self.assertEqual(batch.excluded[0].state, "closed")
+
+            availability.get_validation_cache().set(
+                make_validation_cache_key(
+                    job, detection_method=DETECTION_METHOD_PLATFORM
+                ),
+                {
+                    "state": "open",
+                    "link": "reachable",
+                    "reason": "source_open",
+                },
+                60,
+            )
+            current = service.get_match_batch(batch.batch_id)
+        self.assertFalse(current.is_current)
+        self.assertIn("招聘状态已变化", current.stale_reason or "")
+
+    def test_historical_as_of_does_not_bypass_current_expiry(self):
+        job = make_job(
+            source_job_id="historical-as-of",
+            deadline=date(2026, 12, 29),
+        )
+        service = self.build_service([job])
+        with self.env(OFFERPILOT_JOB_CHECK="local"):
+            search = self.search(service)
+            batch = self.match(service, search.jobs, as_of=date(2026, 12, 28))
+        self.assertEqual(len(batch.excluded), 1)
+        self.assertEqual(batch.excluded[0].state, "expired")
+        self.assertEqual(batch.excluded[0].reason, "deadline_passed")
+
+    def test_closed_hotjob_recovers_through_platform_and_enters_matching(self):
+        job = make_job(
+            source_job_id="hotjob-reopen",
+            status=JobStatus.CLOSED,
+            source_url=(
+                "https://wecruit.hotjob.cn/SU6426c1e1bef57c1e26962897/"
+                "pb/posDetail.html?postId=hotjob-open-1"
+            ),
+        )
+        service = self.build_service([job])
+        with self.env(
+            OFFERPILOT_JOB_CHECK="online",
+            OFFERPILOT_JOB_PLATFORM_ENABLED="1",
+            OFFERPILOT_JOB_HOSTS="wecruit.hotjob.cn",
+        ):
+            search = self.search(service)
+            requests_log: list[str] = []
+            transport = mock_transport(requests_log)
+            with patch.object(
+                link_probe, "_build_transport", return_value=transport
+            ):
+                batch = self.match(service, search.jobs)
+        self.assertEqual(batch.excluded, [])
+        self.assertEqual(len(batch.matches), 1)
+        item = batch.matches[0].item
+        self.assertEqual(item.availability_state, "open")
+        self.assertEqual(item.availability_reason, "source_open")
+        self.assertEqual(item.job.status, JobStatus.CLOSED)
+        self.assertTrue(
+            any(
+                urlsplit(url).path.startswith(
+                    "/wecruit/positionInfo/listPositionDetail/"
+                )
+                for url in requests_log
+            )
+        )
+        self.assertNotIn(
+            "source_closed",
+            [criterion.reason for criterion in batch.matches[0].criteria],
+        )
 
 
 if __name__ == "__main__":

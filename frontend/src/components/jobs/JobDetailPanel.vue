@@ -12,6 +12,7 @@ import {
   formatDateTime,
   freshnessLabel,
   isAvailabilityClosed,
+  isAvailabilityExpired,
   JOB_STATUS_LABELS,
   MATCH_CATEGORY_META,
   RECRUIT_TYPE_LABELS,
@@ -25,6 +26,7 @@ const props = defineProps<{
   favorite: boolean;
   busy: boolean;
   verifying: boolean;
+  matching: boolean;
   isMock: boolean;
 }>();
 const emit = defineEmits<{
@@ -38,6 +40,29 @@ const salary = computed(() => props.item ? displaySalary(props.item.job) : null)
 const matchMeta = computed(() => props.item ? MATCH_CATEGORY_META[props.item.match_category] : null);
 const availability = computed(() => (props.item ? availabilityMeta(props.item) : null));
 const closedForAi = computed(() => (props.item ? isAvailabilityClosed(props.item) : false));
+const verifyDisabled = computed(() => (
+  props.busy
+  || props.verifying
+  || props.matching
+  || !props.item?.trusted
+  || props.isMock
+  || (props.item ? isAvailabilityExpired(props.item) : false)
+));
+const verifyLabel = computed(() => {
+  if (props.verifying) return "深度验证中...";
+  return closedForAi.value ? "实时复检" : "浏览器深度验证";
+});
+const sourceStatusLabel = computed(() => {
+  const item = props.item;
+  if (!item) return "";
+  if (
+    item.availability_state === "open"
+    && (item.job.status === "closed" || item.job.status === "expired")
+  ) {
+    return "实时复检开放（原快照已关闭）";
+  }
+  return JOB_STATUS_LABELS[item.job.status] ?? item.job.status;
+});
 const sourceLink = computed(() => props.item?.job.detail_url || props.item?.job.source_url || null);
 const sourceLinkLabel = computed(() => props.item?.job.detail_url ? "岗位详情页" : "原始来源链接");
 const requirementText = computed(() => props.item?.job.requirements?.trim() || "来源未提供招聘要求");
@@ -95,7 +120,7 @@ function displayCriterionRequirement(criterion: CriterionResult): string {
         <div class="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-[#8A8EA4]">
           <span>发布：{{ formatDate(item.job.published_at) }}</span>
           <span>观测：{{ formatDateTime(item.job.observed_at) }}</span>
-          <span>{{ JOB_STATUS_LABELS[item.job.status] ?? item.job.status }} · {{ freshnessLabel(item.job.freshness) }}</span>
+          <span>{{ sourceStatusLabel }} · {{ freshnessLabel(item.job.freshness) }}</span>
           <span v-if="sourceLink">原始链接：<a :href="sourceLink" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-0.5 text-[#6366F1] hover:underline">{{ sourceLinkLabel }} <ExternalLink :size="10" /></a></span>
           <span v-else>原始链接：来源未提供</span>
         </div>
@@ -185,11 +210,11 @@ function displayCriterionRequirement(criterion: CriterionResult): string {
           variant="outline"
           size="sm"
           class="!h-8 !text-[11px]"
-          :disabled="busy || verifying || !item.trusted || closedForAi || isMock"
+          :disabled="verifyDisabled"
           data-testid="job-browser-verify"
           @click="emit('deep-verify')"
         >
-          <RefreshCw :size="12" class="mr-1" :class="verifying ? 'animate-spin' : ''" />{{ verifying ? "深度验证中..." : "浏览器深度验证" }}
+          <RefreshCw :size="12" class="mr-1" :class="verifying ? 'animate-spin' : ''" />{{ verifyLabel }}
         </Button>
         <span class="ml-auto text-[10px] text-[#9AA0B4]">{{ closedForAi ? "已关闭或过期岗位不进入 AI 分析，仍可查看详情与保留收藏" : isMock ? "Mock 合成岗位" : "深度验证需用户主动触发；跳转助手后仍需主动发送并授权" }}</span>
       </div>

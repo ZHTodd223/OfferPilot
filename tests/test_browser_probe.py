@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 import logging
+import os
 import socket
 import time
 import unittest
@@ -328,7 +329,10 @@ class BrowserTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self.env_patch = patch.dict(
             "os.environ",
-            {link_probe.ALLOWED_HOSTS_ENV: f"{HOST},{HOST2}"},
+            {
+                link_probe.ALLOWED_HOSTS_ENV: f"{HOST},{HOST2}",
+                browser_probe.BROWSER_UNPINNED_NETWORK_ACK_ENV: "1",
+            },
             clear=False,
         )
         self.env_patch.start()
@@ -424,6 +428,26 @@ class TestEligibilityAndUnavailable(BrowserTestBase):
         job = make_job()
         with patch.object(browser_probe, "_load_playwright", return_value=None):
             results = browser_probe.probe_browser_jobs([job])
+        self.assertEqual(
+            results[job.identity],
+            {"state": "unknown", "link": "unchecked", "reason": "skipped"},
+        )
+
+    def test_unpinned_network_refused_without_explicit_ack(self) -> None:
+        job = make_job()
+        with patch.dict(
+            os.environ,
+            {browser_probe.BROWSER_UNPINNED_NETWORK_ACK_ENV: ""},
+            clear=False,
+        ):
+            with patch.object(
+                browser_probe,
+                "_load_playwright",
+                return_value=lambda: (_ for _ in ()).throw(
+                    AssertionError("browser must not launch without network ack")
+                ),
+            ):
+                results = browser_probe.probe_browser_jobs([job])
         self.assertEqual(
             results[job.identity],
             {"state": "unknown", "link": "unchecked", "reason": "skipped"},

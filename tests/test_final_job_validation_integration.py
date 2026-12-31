@@ -314,7 +314,7 @@ class BrowserVerificationServiceTests(unittest.TestCase):
         self.assertFalse(failed.updated)
         self.assertIn("保留", failed.message)
 
-    def test_local_closed_job_is_not_sent_to_browser(self) -> None:
+    def test_local_closed_job_uses_platform_recheck_and_can_restore(self) -> None:
         closed_job = make_job("already-closed", status=JobStatus.CLOSED)
         item = self.registry.record_jobs(
             [closed_job], origin="search", source_label="Job Radar", snapshot_kind="historical_snapshot"
@@ -325,7 +325,22 @@ class BrowserVerificationServiceTests(unittest.TestCase):
                 response = self.service.verify_job_browser(ref)
         self.assertFalse(response.updated)
         self.assertEqual(response.item.availability_state, "closed")
-        self.assertIn("无需", response.message)
+        self.assertIn("OFFERPILOT_JOB_PLATFORM_ENABLED", response.message)
+
+        with clean_env({
+            "OFFERPILOT_JOB_CHECK": "online",
+            "OFFERPILOT_JOB_BROWSER_ENABLED": "1",
+            "OFFERPILOT_JOB_PLATFORM_ENABLED": "1",
+        }):
+            with patch.object(
+                availability, "assess_jobs", return_value={closed_job.identity: OPEN}
+            ) as assess:
+                restored = self.service.verify_job_browser(ref)
+        self.assertTrue(restored.updated)
+        self.assertEqual(restored.item.availability_state, "open")
+        self.assertEqual(restored.item.availability_reason, "source_open")
+        self.assertEqual(assess.call_args.kwargs["detection_method"], DETECTION_METHOD_STATIC_HTTP)
+        self.assertTrue(assess.call_args.kwargs["force_refresh"])
 
     def test_manual_source_without_radar_url_is_rejected(self) -> None:
         manual_job = make_job("manual-browser", source="manual", source_url=None)

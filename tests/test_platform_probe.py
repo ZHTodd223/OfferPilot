@@ -355,6 +355,37 @@ class PlatformProbeTests(unittest.TestCase):
             "state": "unknown", "link": "reachable", "reason": "unverified",
         })
 
+    def test_hotjob_open_requires_strict_boolean_can_delivery(self):
+        post_id = "abcdef123456"
+        job = make_job(
+            "hotjob-1:1",
+            "https://wecruit.hotjob.cn/SU6426c1e1bef57c1e26962897/pb/posDetail.html"
+            f"?postId={post_id}",
+        )
+        payloads = [
+            {"postId": post_id},
+            {"postId": post_id, "canDelivery": None},
+            {"postId": post_id, "canDelivery": False},
+            {"postId": post_id, "canDelivery": "true"},
+            {"postId": post_id, "canDelivery": 1},
+        ]
+        for data in payloads:
+            with self.subTest(data=data):
+                results, _ = self.run_probe(
+                    jobs=[job],
+                    handler=lambda request, data=data: httpx.Response(
+                        200, json={"state": "200", "data": data}
+                    ),
+                )
+                self.assertEqual(
+                    results[job.identity],
+                    {
+                        "state": "unknown",
+                        "link": "reachable",
+                        "reason": "unverified",
+                    },
+                )
+
     def test_hotjob_malformed_errors_and_unsupported(self):
         job = make_job(
             "hotjob-1:1",

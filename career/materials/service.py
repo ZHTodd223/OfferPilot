@@ -5,10 +5,11 @@ facts.py 重建、修改使旧确认失效、确认需显式 acknowledged。
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from pydantic import ValidationError
 
+from career.jobs import availability
 from career.jobs.models import Job
 from career.materials import facts as fact_rules
 from career.materials.models import (
@@ -161,6 +162,13 @@ class MaterialService:
         self._validate_inputs(resume, job, material_type)
         if consented is not True:
             raise MaterialConsentRequired("请先确认允许将简历内容发送至外部模型。")
+        if availability.job_check_mode() != availability.JOB_CHECK_OFF:
+            entry = availability.effective_availability(job, today=date.today())
+            if entry["state"] in {"closed", "expired"}:
+                label = "已关闭" if entry["state"] == "closed" else "已过期"
+                raise MaterialInputError(
+                    f"该岗位{label}，不能生成材料；原有记录保持不变。"
+                )
 
         # 本次生成只使用一份简历深拷贝，提示词与事实验证读取同一版本。
         resume_snapshot = resume.model_copy(deep=True)

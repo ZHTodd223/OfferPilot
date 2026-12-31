@@ -255,3 +255,10 @@ python -m unittest tests.test_platform_probe -v
 - Hotjob 不存在的 `postId` 也返回 1017 关闭文案，平台将其解释为岗位不可用/关闭；若后续需要区分“已删除”和“已停招”，需要平台提供更细状态字段，当前按任务要求保守返回 `closed` 仅在明确关闭业务字段出现时。
 - 数据库 `closed_at` 与当前线上状态并不总是一致（本轮也观察到快照中标记 closed 的旧版页面线上已开放、快照中 open 的岗位线上已停招），实时判断应以本次公开接口/页面结果为准。
 - 本轮未修改调度接入层；后续若需把平台探测接入 `availability.py` 或 Agent 工具，建议由负责集成者在独立分支完成，继续保持主机白名单、预算、并发、身份校验和只返回固定短码的边界。
+
+## 9. 最终集成整改说明（2026-12-31）
+
+- Hotjob 最终适配器不再仅凭 `state=200` + `postId` 匹配判开放：必须同时满足 `data.canDelivery is True`；`false`、缺失、`null`、字符串和数字均保持 `unknown/reachable/unverified`，不反推断关闭。
+- 北森仍要求 `Data.Status=1` 且目标 `Id`/`JobAdId` 匹配；旧版 HTML 仅在明确停用文案时判关闭。
+- 统一调度在 `online` 下允许未过期、带合格原始链接的本地 `CLOSED` 岗位进入受控复检；平台证据明确 OPEN 才能恢复，复检失败或 UNKNOWN 保留原有关闭结论。明确过期（包括同时 CLOSED）始终硬排除。
+- Job Radar 搜索仍使用 `include_closed=False`；恢复入口只覆盖当前请求中已登记的可信岗位，不扫描数据库全部关闭岗位。

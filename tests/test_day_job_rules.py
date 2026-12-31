@@ -8,10 +8,12 @@ from __future__ import annotations
 import sys
 import types
 import unittest
+import os
 from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from unittest.mock import patch
 
+from career.jobs import availability, link_probe
 from career.jobs.availability import MAX_PROBE_JOBS, PROBE_BUDGET_SECONDS, assess_jobs, evaluate_local
 from career.jobs.models import Job, JobFreshness, JobStatus
 
@@ -178,7 +180,7 @@ class EvaluateLocalTests(unittest.TestCase):
             {"state": "unknown", "link": "unchecked", "reason": "unverified"},
         )
 
-    def test_source_closed_wins_over_expired_and_deadline(self):
+    def test_deadline_passed_wins_over_source_closed(self):
         job = make_job(
             source_job_id="closed-first",
             status=JobStatus.CLOSED,
@@ -187,7 +189,7 @@ class EvaluateLocalTests(unittest.TestCase):
         )
         self.assertEqual(
             evaluate_local(job, today=TODAY),
-            {"state": "closed", "link": "unchecked", "reason": "source_closed"},
+            {"state": "expired", "link": "unchecked", "reason": "deadline_passed"},
         )
 
     def test_expired_status_uses_structured_status_only(self):
@@ -711,6 +713,106 @@ class ProbeResultMergingTests(unittest.TestCase):
             {"state": "unknown", "link": "error", "reason": "probe_error"},
         )
         self.assertTrue(any("ModuleNotFoundError" in line for line in logs.output))
+
+
+class ClosedOnlineRecheckTests(unittest.TestCase):
+    """本地 CLOSED 仅在 online 下进入受控复检，且只有明确 OPEN 能恢复。"""
+
+    OPEN = {"state": "open", "link": "reachable", "reason": "source_open"}
+    UNVERIFIED = {"state": "unknown", "link": "reachable", "reason": "unverified"}
+    PROBE_ERROR = {"state": "unknown", "link": "error", "reason": "probe_error"}
+    CLOSED_LOCAL = {"state": "closed", "link": "unchecked", "reason": "source_closed"}
+
+    def setUp(self) -> None:
+        availability.clear_validation_cache()
+
+    def tearDown(self) -> None:
+        availability.clear_validation_cache()
+
+    def _env(self):
+        return patch.dict(
+            os.environ,
+            {
+                "OFFERPILOT_JOB_CHECK": "online",
+                "OFFERPILOT_JOB_HOSTS": "jobs.example.invalid",
+            },
+            clear=False,
+        )
+
+    def _closed_job(self, source_job_id: str) -> Job:
+        return make_job(
+            source_job_id=source_job_id,
+            status=JobStatus.CLOSED,
+            source_url=f"https://jobs.example.invalid/radar/{source_job_id}",
+        )
+
+    def test_local_closed_to_online_explicit_open(self) -> None:
+        job = self._closed_job("reopened")
+        with self._env():
+            with patch.object(
+                link_probe, "probe_jobs", return_value={job.identity: dict(self.OPEN)}
+            ) as probe:
+                result = assess_jobs([job], today=TODAY, online=True)
+        self.assertEqual(result[job.identity], self.OPEN)
+        self.assertEqual(probe.call_count, 1)
+
+    def test_local_closed_to_online_unknown_or_error_keeps_closed(self) -> None:
+        for probe_result in (self.UNVERIFIED, self.PROBE_ERROR):
+            with self.subTest(probe_result=probe_result):
+                availability.clear_validation_cache()
+                job = self._closed_job(
+                    "keep-closed-" + probe_result["reason"]
+                )
+                with self._env():
+                    with patch.object(
+                        link_probe,
+                        "probe_jobs",
+                        return_value={job.identity: dict(probe_result)},
+                    ):
+                        result = assess_jobs([job], today=TODAY, online=True)
+                self.assertEqual(result[job.identity], self.CLOSED_LOCAL)
+
+    def test_closed_and_past_deadline_is_hard_expired_without_probe(self) -> None:
+        job = make_job(
+            source_job_id="closed-expired",
+            status=JobStatus.CLOSED,
+            deadline=date(2026, 12, 29),
+            source_url="https://jobs.example.invalid/radar/closed-expired",
+        )
+        with self._env():
+            with patch.object(
+                link_probe, "probe_jobs", side_effect=AssertionError("expired must not probe")
+            ):
+                result = assess_jobs([job], today=TODAY, online=True)
+        self.assertEqual(
+            result[job.identity],
+            {"state": "expired", "link": "unchecked", "reason": "deadline_passed"},
+        )
+
+    def test_local_and_off_never_probe_closed_job(self) -> None:
+        job = self._closed_job("local-closed")
+        with patch.object(
+            link_probe, "probe_jobs", side_effect=AssertionError("offline must not probe")
+        ):
+            with patch.dict(os.environ, {"OFFERPILOT_JOB_CHECK": "local"}, clear=False):
+                local = assess_jobs([job], today=TODAY, online=False)
+            with patch.dict(os.environ, {"OFFERPILOT_JOB_CHECK": "off"}, clear=False):
+                off = assess_jobs([job], today=TODAY, online=False)
+        self.assertEqual(local[job.identity], self.CLOSED_LOCAL)
+        self.assertEqual(off[job.identity], self.CLOSED_LOCAL)
+
+    def test_closed_job_host_outside_allowlist_does_not_consume_probe(self) -> None:
+        job = make_job(
+            source_job_id="not-allowed",
+            status=JobStatus.CLOSED,
+            source_url="https://not-allowed.example.invalid/radar/not-allowed",
+        )
+        with self._env():
+            with patch.object(
+                link_probe, "probe_jobs", side_effect=AssertionError("host not allowlisted")
+            ):
+                result = assess_jobs([job], today=TODAY, online=True)
+        self.assertEqual(result[job.identity], self.CLOSED_LOCAL)
 
 
 if __name__ == "__main__":

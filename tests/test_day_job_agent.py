@@ -298,8 +298,8 @@ class SearchJobsDayCheckTests(ToolTestBase):
         self.assertEqual(self.state.job_count, 3)
         self.assertEqual(result["data"]["job_count"], 3)
 
-        self.assertIn("本地招聘状态初筛", result["summary"])
-        self.assertIn("未联网核实", result["summary"])
+        self.assertIn("招聘状态提示", result["summary"])
+        self.assertIn("本次搜索未联网", result["summary"])
         self.assertIn("job_radar:J1 已关闭", result["message"])
         self.assertIn("job_radar:J2 已过期", result["message"])
         # 不把详情页当成投递入口。
@@ -381,6 +381,26 @@ class MatchJobsDayCheckTests(ToolTestBase):
     def remember(self, jobs: list[Job]):
         self.state.remember_jobs(jobs)
         return [job.identity for job in jobs]
+
+    def test_explicit_online_open_restores_locally_closed_job(self):
+        job = make_job(
+            source_job_id="J1",
+            status=JobStatus.CLOSED,
+            deadline=date(2099, 1, 1),
+        )
+        identities = self.remember([job])
+        fake = FakeAvailability(
+            {job.identity: entry("open", reason="source_open")}
+        )
+        with injected_availability(fake, env="online"):
+            result = self.invoke(self.tool, {"job_identities": identities})
+        self.assertEqual(result["status"], ToolStatus.OK.value)
+        self.assertTrue(fake.calls[0]["online"])
+        self.assertEqual(self.matching.calls[-1]["identities"], identities)
+        self.assertEqual(result["data"]["matches"][0]["identity"], job.identity)
+        self.assertEqual(
+            result["data"]["matches"][0]["availability"]["state"], "open"
+        )
 
     def test_partial_skip_preserves_order_and_counts(self):
         jobs = [
@@ -567,9 +587,11 @@ class MatchJobsDayCheckTests(ToolTestBase):
             result = self.invoke(self.tool, {"job_identities": identities})
 
         self.assertEqual(result["status"], ToolStatus.OK.value)
-        self.assertEqual(self.matching.calls[0]["identities"], identities)
-        self.assertEqual(result["data"]["matched_count"], 2)
-        self.assertEqual(result["data"]["skipped_count"], 0)
+        self.assertEqual(
+            self.matching.calls[0]["identities"], ["job_radar:J4"]
+        )
+        self.assertEqual(result["data"]["matched_count"], 1)
+        self.assertEqual(result["data"]["skipped_count"], 1)
         self.assertIn("本次未核实", result["summary"])
 
     def test_dependency_exception_keeps_original_business(self):

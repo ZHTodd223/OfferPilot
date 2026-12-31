@@ -17,7 +17,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from career.agent_tools import job_tools
-from career.jobs import availability, exploration_service, link_probe, validation_cache
+from career.jobs import (
+    availability,
+    browser_probe,
+    exploration_service,
+    link_probe,
+    validation_cache,
+)
 from career.jobs.models import Job, JobStatus, RecruitType
 from career.jobs.validation_cache import (
     CACHE_RULE_VERSION,
@@ -43,8 +49,10 @@ CONFIG_ENV_KEYS = (
     "OFFERPILOT_JOB_HOSTS_FILE",
 )
 PAGE_CLOSED = {"state": "closed", "link": "reachable", "reason": "page_closed"}
+OPEN = {"state": "open", "link": "reachable", "reason": "source_open"}
 UNVERIFIED = {"state": "unknown", "link": "reachable", "reason": "unverified"}
 SKIPPED = {"state": "unknown", "link": "unchecked", "reason": "skipped"}
+PROBE_ERROR = {"state": "unknown", "link": "error", "reason": "probe_error"}
 
 
 def make_job(
@@ -233,6 +241,61 @@ class ValidationCacheUnitTests(unittest.TestCase):
         leader.finish(PAGE_CLOSED, 60)
         self.assertEqual(follower.wait(timeout=1.0), PAGE_CLOSED)
         self.assertEqual(cache.get(key), PAGE_CLOSED)
+
+    def test_new_strong_opposite_state_replaces_old_strong_state(self) -> None:
+        for old, new in ((PAGE_CLOSED, OPEN), (OPEN, PAGE_CLOSED)):
+            with self.subTest(old=old, new=new):
+                cache = ValidationCache(capacity=2)
+                key = make_key()
+                cache.set(key, old, 60)
+                _, leader = cache.acquire(key, ignore_cached=True)
+                assert leader is not None
+                self.assertEqual(leader.finish(new, 60), new)
+                self.assertEqual(cache.get(key), new)
+
+    def test_force_refresh_supersedes_old_flight_and_late_result_cannot_store(self) -> None:
+        cache = ValidationCache(capacity=2)
+        key = make_key()
+        _, old_leader = cache.acquire(key)
+        _, new_leader = cache.acquire(
+            key, ignore_cached=True, supersede=True
+        )
+        assert old_leader is not None and new_leader is not None
+        new_leader.finish(OPEN, 60)
+        old_leader.finish(PAGE_CLOSED, 60)
+        self.assertEqual(cache.get(key), OPEN)
+
+    def test_abort_wakes_follower_and_allows_new_leader(self) -> None:
+        cache = ValidationCache(capacity=2)
+        key = make_key()
+        _, leader = cache.acquire(key)
+        _, follower = cache.acquire(key)
+        assert leader is not None and follower is not None
+        leader.abort()
+        self.assertIsNone(follower.wait(timeout=1.0))
+        _, next_leader = cache.acquire(key)
+        assert next_leader is not None
+        self.assertTrue(next_leader.leader)
+
+    def test_open_strong_state_is_not_cleared_by_network_error(self) -> None:
+        cache = ValidationCache(capacity=2)
+        key = make_key()
+        cache.set(key, OPEN, 60)
+        _, leader = cache.acquire(key, ignore_cached=True)
+        assert leader is not None
+        self.assertEqual(leader.finish(PROBE_ERROR, 60), OPEN)
+        self.assertEqual(cache.get(key), OPEN)
+
+    def test_expired_strong_state_then_unknown_returns_unknown(self) -> None:
+        clock = FakeClock()
+        cache = ValidationCache(capacity=2, clock=clock)
+        key = make_key()
+        cache.set(key, PAGE_CLOSED, 1)
+        clock.advance(2)
+        _, leader = cache.acquire(key, ignore_cached=True)
+        assert leader is not None
+        self.assertEqual(leader.finish(PROBE_ERROR, 60), PROBE_ERROR)
+        self.assertEqual(cache.get(key), PROBE_ERROR)
 
 
 class AvailabilityCacheIntegrationTests(unittest.TestCase):
@@ -442,7 +505,7 @@ class AvailabilityCacheIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(
             closed_result[closed_job.identity],
-            {"state": "closed", "link": "unchecked", "reason": "source_closed"},
+            {"state": "expired", "link": "unchecked", "reason": "deadline_passed"},
         )
         self.assertEqual(calls, ["probe"])
 
@@ -555,6 +618,82 @@ class AvailabilityCacheIntegrationTests(unittest.TestCase):
                             result = availability.assess_jobs([job], today=TODAY, online=True)
         self.assertEqual(result[job.identity], PAGE_CLOSED)
         self.assertIn("validation_cache_store_failed category=RuntimeError", "\n".join(logs.output))
+
+    def test_force_refresh_and_cross_method_open_replaces_older_closed(self) -> None:
+        job = make_job(source_job_id="cross-method-reopen")
+        cache = availability.get_validation_cache()
+        cache.set(
+            make_validation_cache_key(
+                job, detection_method=DETECTION_METHOD_STATIC_HTTP
+            ),
+            PAGE_CLOSED,
+            60,
+        )
+        cache.set(
+            make_validation_cache_key(
+                job, detection_method=DETECTION_METHOD_BROWSER
+            ),
+            PAGE_CLOSED,
+            60,
+        )
+        with clean_env(
+            {
+                "OFFERPILOT_JOB_CHECK": "online",
+                "OFFERPILOT_JOB_BROWSER_ENABLED": "1",
+                "OFFERPILOT_JOB_HOSTS": HOST,
+            }
+        ):
+            with patch.object(
+                browser_probe,
+                "probe_browser_jobs",
+                return_value={job.identity: dict(OPEN)},
+            ):
+                result = availability.assess_jobs(
+                    [job],
+                    today=TODAY,
+                    online=True,
+                    detection_method=DETECTION_METHOD_BROWSER,
+                    force_refresh=True,
+                )
+        self.assertEqual(result[job.identity], OPEN)
+        self.assertEqual(
+            cache.get(
+                make_validation_cache_key(
+                    job, detection_method=DETECTION_METHOD_BROWSER
+                )
+            ),
+            OPEN,
+        )
+
+    def test_schedule_exception_releases_flight_and_next_request_succeeds(self) -> None:
+        job = make_job(source_job_id="schedule-error")
+        with clean_env(
+            {
+                "OFFERPILOT_JOB_CHECK": "online",
+                "OFFERPILOT_JOB_HOSTS": HOST,
+            }
+        ):
+            with patch.object(
+                availability,
+                "_run_probe_groups",
+                side_effect=[
+                    RuntimeError("thread start failed"),
+                    {
+                        DETECTION_METHOD_STATIC_HTTP: {
+                            job.identity: dict(OPEN)
+                        }
+                    },
+                ],
+            ) as groups:
+                first = availability.assess_jobs(
+                    [job], today=TODAY, online=True
+                )
+                second = availability.assess_jobs(
+                    [job], today=TODAY, online=True
+                )
+        self.assertEqual(first[job.identity], PROBE_ERROR)
+        self.assertEqual(second[job.identity], OPEN)
+        self.assertEqual(groups.call_count, 2)
 
 
 class UnifiedConfigTests(unittest.TestCase):

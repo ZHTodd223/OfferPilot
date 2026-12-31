@@ -105,6 +105,12 @@ export function isAvailabilityClosed(
   return item.availability_state === "closed" || item.availability_state === "expired";
 }
 
+export function isAvailabilityExpired(
+  item: Pick<JobItem, "availability_state">,
+): boolean {
+  return item.availability_state === "expired";
+}
+
 /** 招聘类型只展示中文用户文案，避免英文枚举与中文来源标签重复。 */
 export function displayRecruitLabels(job: Job): string[] {
   const labels = job.recruit_labels.map((label) => label.trim()).filter(Boolean);

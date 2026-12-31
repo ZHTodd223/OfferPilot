@@ -315,31 +315,42 @@ function applyVerification(item: JobItem) {
 
 async function handleBrowserVerify() {
   const item = selectedItem.value;
-  if (!item) return;
+  if (!item || controller.matching) return;
   const identity = jobIdentity(item);
   if (verifyingIdentities.value.has(identity)) return;
   setVerifying(identity, true);
   controller.clearFeedback();
   try {
     const response = await controller.verifyJobBrowser(item);
-    if (!response) return;
+    if (!response) {
+      // 验证失败属于发起时的岗位；用户已切换详情时不沿用全局错误提示。
+      if (selectedIdentity.value !== identity) controller.clearFeedback();
+      return;
+    }
     if (!response.updated) {
-      controller.notice = response.message;
+      if (selectedIdentity.value === identity) {
+        controller.notice = response.message;
+      } else {
+        controller.clearFeedback();
+      }
       return;
     }
     applyVerification(response.item);
     // 可用性变化会影响批量匹配的排除范围，旧批次不能继续展示为当前结论。
+    ++matchSeq;
     if (matchBatch.value?.is_current) {
       matchBatch.value = null;
       matchFilter.value = "all";
       matchNotice.value = "岗位状态已更新，旧匹配结果已失效，请重新执行批量匹配。";
     }
+    if (selectedIdentity.value !== identity) controller.clearFeedback();
   } finally {
     setVerifying(identity, false);
   }
 }
 
 async function handleMatch() {
+  if (controller.matching || verifyingIdentities.value.size > 0) return;
   const seq = ++matchSeq;
   matchNotice.value = "";
   const valid = await validateCurrentMatch();
@@ -524,7 +535,7 @@ function cityButtonText() {
             </template>
             <span v-else class="text-[#B26A16]">未确认简历，请前往 <RouterLink to="/resume" class="text-[#6366F1] hover:underline">我的简历</RouterLink></span>
           </div>
-          <Button size="sm" class="!h-7 !bg-[#6366F1] !text-[11px] hover:!bg-[#5558E3]" :disabled="controller.matching || !trustedScopeCount" @click="handleMatch">
+          <Button size="sm" class="!h-7 !bg-[#6366F1] !text-[11px] hover:!bg-[#5558E3]" :disabled="controller.matching || verifyingIdentities.size > 0 || !trustedScopeCount" @click="handleMatch">
             <RefreshCw :size="11" class="mr-1" />{{ controller.matching ? "匹配中..." : matchBatch ? "重新匹配" : "批量匹配" }}
           </Button>
         </div>
@@ -622,6 +633,7 @@ function cityButtonText() {
               :favorite="selectedItem ? favoriteSet.has(jobIdentity(selectedItem)) : false"
               :busy="handoffBusy"
               :verifying="selectedItem ? verifyingIdentities.has(jobIdentity(selectedItem)) : false"
+              :matching="controller.matching"
               :is-mock="controller.isMock"
               @toggle-favorite="selectedItem && handleToggleFavorite(selectedItem)"
               @ai-analysis="handoffToAssistant('analysis')"

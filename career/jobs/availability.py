@@ -17,6 +17,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
 
@@ -31,7 +32,6 @@ from career.jobs.validation_cache import (
     ValidationCacheKey,
     is_conclusive_probe_result,
     make_validation_cache_key,
-    probe_result_strength,
     ttl_for_probe_result,
 )
 
@@ -60,7 +60,8 @@ JOB_PLATFORM_ENABLED_ENV = "OFFERPILOT_JOB_PLATFORM_ENABLED"
 JOB_ALLOWED_HOSTS_ENV = "OFFERPILOT_JOB_HOSTS"
 JOB_ALLOWED_HOSTS_FILE_ENV = "OFFERPILOT_JOB_HOSTS_FILE"
 
-_EXCLUDED_STATES = frozenset({"closed", "expired"})
+_HARD_EXCLUDED_STATES = frozenset({"expired"})
+_STRONG_BUSINESS_STATES = frozenset({"open", "closed"})
 _ALLOWED_STATES = frozenset({"closed", "expired", "open", "suspect", "unknown"})
 _ALLOWED_LINKS = frozenset({"missing", "unchecked", "reachable", "broken", "restricted", "error"})
 _PROBE_REASONS = frozenset(
@@ -193,11 +194,11 @@ def _result(state: str, link: str, reason: str) -> dict[str, str]:
 def evaluate_local(job: Job, *, today: date) -> dict[str, str]:
     """只按来源结构化状态和明确截止日期给出本地结论，不修改 Job。"""
     link = "unchecked" if _has_source_url(job) else "missing"
-    if job.status == JobStatus.CLOSED:
-        return _result("closed", link, "source_closed")
     if job.status == JobStatus.EXPIRED or (job.deadline is not None and job.deadline < today):
         # 截止日当天仍保留，只有明确早于 today 才算过期。
         return _result("expired", link, "deadline_passed")
+    if job.status == JobStatus.CLOSED:
+        return _result("closed", link, "source_closed")
     if link == "missing":
         return _result("unknown", "missing", "no_url")
     return _result("unknown", "unchecked", "unverified")
@@ -301,41 +302,136 @@ def _finish_cache_token(token: FlightToken, result: dict[str, str]) -> dict[str,
         return None
 
 
-def _read_cached(cache: ValidationCache, job: Job, method: str) -> tuple[str, dict[str, str] | None]:
-    getter = getattr(cache, "get", None)
-    if not callable(getter):
-        return "missing", None
+def _read_cached(
+    cache: ValidationCache, job: Job, method: str
+) -> tuple[str, dict[str, str] | None, float]:
+    getter = getattr(cache, "get_with_time", None)
+    fallback = getattr(cache, "get", None)
+    if not callable(getter) and not callable(fallback):
+        return "missing", None, 0.0
     try:
         key = make_validation_cache_key(job, detection_method=method)
-        cached = getter(key)
+        if callable(getter):
+            record = getter(key)
+            cached = record[0] if record is not None else None
+            stored_at = record[1] if record is not None else 0.0
+        else:
+            cached = fallback(key)
+            stored_at = 0.0
     except Exception as error:  # noqa: BLE001 - 缓存异常降级为真实探测
         logger.warning("job_availability_cache_failed category=%s", type(error).__name__)
-        return "error", None
+        return "error", None, 0.0
     if cached is None:
-        return "missing", None
+        return "missing", None, 0.0
     accepted = _valid_probe_result(cached)
     if accepted is None:
         try:
             cache.discard(key)
         except Exception:  # noqa: BLE001 - 丢弃损坏缓存失败不影响探测
             pass
-        return "missing", None
-    return "ok", accepted
+        return "missing", None, 0.0
+    return "ok", accepted, float(stored_at)
+
+
+def _best_cached(
+    cache: ValidationCache,
+    job: Job,
+    methods: list[str],
+    *,
+    allowed_states: frozenset[str] | None = None,
+    conclusive: bool = True,
+) -> tuple[str, dict[str, str] | None]:
+    """跨检测方法按写入时间选最新结果，不再用 CLOSED > OPEN 的固定等级。"""
+    best: dict[str, str] | None = None
+    best_stored_at = -1.0
+    for method in methods:
+        status, accepted, stored_at = _read_cached(cache, job, method)
+        if status == "error":
+            return "error", None
+        if status != "ok" or accepted is None:
+            continue
+        if allowed_states is not None and accepted["state"] not in allowed_states:
+            continue
+        if conclusive and not is_conclusive_probe_result(accepted):
+            continue
+        if best is None or stored_at >= best_stored_at:
+            best = accepted
+            best_stored_at = stored_at
+    return "ok", best
 
 
 def _best_conclusive_cached(
     cache: ValidationCache, job: Job, methods: list[str]
 ) -> tuple[str, dict[str, str] | None]:
-    """只跨方法复用明确结论；弱提示留给计划使用的探测方式重新核实。"""
-    best: dict[str, str] | None = None
-    for method in methods:
-        status, accepted = _read_cached(cache, job, method)
-        if status == "error":
-            return "error", None
-        if status == "ok" and accepted is not None and is_conclusive_probe_result(accepted):
-            if best is None or probe_result_strength(accepted) > probe_result_strength(best):
-                best = accepted
-    return "ok", best
+    return _best_cached(cache, job, methods, conclusive=True)
+
+
+def _best_open_cached(
+    cache: ValidationCache, job: Job, methods: list[str]
+) -> tuple[str, dict[str, str] | None]:
+    return _best_cached(cache, job, methods, allowed_states=frozenset({"open"}))
+
+
+def effective_availability(job: Job, *, today: date) -> dict[str, str]:
+    """读取本地事实与在线有效缓存，供不联网的详情、交接和材料入口统一使用。
+
+    本地明确过期始终优先；本地 CLOSED 只允许被有效缓存中的明确 OPEN 恢复，
+    绝不被 SUSPECT/UNKNOWN 解除。off/local 模式不读取在线缓存。
+    """
+    local = evaluate_local(job, today=today)
+    if local["state"] == "expired" or job_check_mode() != JOB_CHECK_ONLINE:
+        return local
+    try:
+        cache = get_validation_cache()
+    except Exception as error:  # noqa: BLE001 - 缓存不可用时保持本地结论
+        logger.warning("job_availability_cache_failed category=%s", type(error).__name__)
+        return local
+    methods = [
+        DETECTION_METHOD_BROWSER,
+        DETECTION_METHOD_PLATFORM,
+        DETECTION_METHOD_STATIC_HTTP,
+    ]
+    status, strong = _best_cached(
+        cache,
+        job,
+        methods,
+        allowed_states=_STRONG_BUSINESS_STATES,
+        conclusive=True,
+    )
+    if status == "error":
+        return local
+    if strong is not None:
+        if local["state"] == "closed":
+            return strong if strong["state"] == "open" else local
+        return strong
+    if local["state"] != "closed":
+        status, suspect = _best_cached(
+            cache,
+            job,
+            methods,
+            allowed_states=frozenset({"suspect"}),
+            conclusive=True,
+        )
+        if status == "ok" and suspect is not None:
+            return suspect
+    return local
+
+
+def job_for_effective_status(
+    job: Job, entry: Mapping[str, object] | None
+) -> Job:
+    """生成仅用于本业务的派生副本，不写回来源快照或统一 Job 存储。
+
+    只有明确 OPEN 证据才把原始 CLOSED/EXPIRED 复制为 LISTED，避免匹配服务
+    仍按旧快照状态直接判硬性不符；Job 原始对象保持不变。
+    """
+    if (
+        isinstance(entry, Mapping)
+        and entry.get("state") == "open"
+        and job.status in {JobStatus.CLOSED, JobStatus.EXPIRED}
+    ):
+        return job.model_copy(update={"status": JobStatus.LISTED})
+    return job
 
 
 def _resolve_cached_or_claimed(
@@ -344,6 +440,7 @@ def _resolve_cached_or_claimed(
     results: dict[str, dict[str, str]],
     exec_methods: dict[str, str],
     cache_methods: dict[str, str],
+    local_states: dict[str, str],
     active_methods: list[str],
     cache: ValidationCache | None,
     force_refresh: bool,
@@ -362,12 +459,16 @@ def _resolve_cached_or_claimed(
     for job in batch:
         identity = job.identity
         exec_method = exec_methods[identity]
+        local_state = local_states.get(identity)
         if cache is None or cache_broken:
             probe_jobs.append(job)
             leader_methods[identity] = exec_method
             continue
         if not force_refresh:
-            status, strong = _best_conclusive_cached(cache, job, active_methods)
+            if local_state == "closed":
+                status, strong = _best_open_cached(cache, job, active_methods)
+            else:
+                status, strong = _best_conclusive_cached(cache, job, active_methods)
             if status == "ok" and strong is not None:
                 results[identity] = strong
                 continue
@@ -379,6 +480,12 @@ def _resolve_cached_or_claimed(
         try:
             key = make_validation_cache_key(job, detection_method=cache_methods[identity])
             if force_refresh:
+                cached, token = cache.acquire(
+                    key, ignore_cached=True, supersede=True
+                )
+            elif local_state == "closed":
+                # 本地关闭岗位需要重新核实；绕过 CLOSED/UNKNOWN 旧缓存，
+                # 但仍加入同一个正在进行的复检 flight。
                 cached, token = cache.acquire(key, ignore_cached=True)
             else:
                 cached, token = cache.acquire(key)
@@ -424,6 +531,7 @@ def _merge_probe_results(
     *,
     results: dict[str, dict[str, str]],
     leader_tokens: dict[str, tuple[ValidationCacheKey, FlightToken]],
+    cache_results: bool = True,
 ) -> None:
     if probed is None:
         probed = {}
@@ -446,9 +554,14 @@ def _merge_probe_results(
                 result = accepted
         token_spec = leader_tokens.get(identity)
         if token_spec is not None:
-            effective = _finish_cache_token(token_spec[1], result)
-            if effective is not None:
-                result = effective
+            if cache_results:
+                effective = _finish_cache_token(token_spec[1], result)
+                if effective is not None:
+                    result = effective
+            else:
+                # 调度阶段失败时结果不是站点事实，只释放 flight，不把
+                # probe_error 写入缓存；后续请求仍能重新成为 leader。
+                token_spec[1].abort()
         results[identity] = result
 
 
@@ -470,13 +583,14 @@ def _wait_for_followers(
         accepted = _valid_probe_result(shared) if shared is not None else None
         if accepted is None:
             accepted = _probe_degraded()
-        if cache is not None:
-            status, strong = _best_conclusive_cached(cache, job, active_methods)
-            if (
-                status == "ok"
-                and strong is not None
-                and probe_result_strength(strong) > probe_result_strength(accepted)
-            ):
+        if cache is not None and accepted.get("state") not in _STRONG_BUSINESS_STATES:
+            status, strong = _best_cached(
+                cache,
+                job,
+                active_methods,
+                allowed_states=_STRONG_BUSINESS_STATES,
+            )
+            if status == "ok" and strong is not None:
                 accepted = strong
         results[identity] = accepted
 
@@ -495,12 +609,15 @@ def _prefer_strong_cached(
         current = results.get(identity)
         if current is None:
             continue
-        status, strong = _best_conclusive_cached(cache, job, active_methods)
-        if (
-            status == "ok"
-            and strong is not None
-            and probe_result_strength(strong) > probe_result_strength(current)
-        ):
+        if current.get("state") in _STRONG_BUSINESS_STATES:
+            continue
+        status, strong = _best_cached(
+            cache,
+            job,
+            active_methods,
+            allowed_states=_STRONG_BUSINESS_STATES,
+        )
+        if status == "ok" and strong is not None:
             results[identity] = strong
 
 
@@ -532,30 +649,52 @@ def assess_jobs(
     普通批量保持每批最多 6 个岗位；平台与静态探测共享 2 秒截止时间，平台不支持的
     岗位由通用 HTTP 探测。显式浏览器使用独立 8 秒预算，不进入默认同步匹配流程。
     """
-    results: dict[str, dict[str, str]] = {}
+    local_results: dict[str, dict[str, str]] = {}
     seen: set[str] = set()
     for job in jobs:
         identity = job.identity
         if identity in seen:
             continue
         seen.add(identity)
-        results[identity] = evaluate_local(job, today=today)
+        local_results[identity] = evaluate_local(job, today=today)
+    results = dict(local_results)
 
     if not online:
         return results
 
     batch: list[Job] = []
     batch_identities: list[str] = []
+    link_probe_module = None
+    allowed_hosts = None
+    try:
+        from career.jobs import link_probe as _link_probe
+
+        link_probe_module = _link_probe
+        allowed_hosts = _link_probe._allowed_hosts()
+    except Exception as error:  # noqa: BLE001 - 白名单读取失败时禁止关闭岗位复检
+        logger.warning(
+            "job_availability_host_config_unavailable category=%s",
+            type(error).__name__,
+        )
     for job in jobs:
         if len(batch) >= MAX_PROBE_JOBS:
             break
         identity = job.identity
         if identity not in results or identity in batch_identities:
             continue
-        if results[identity]["state"] in _EXCLUDED_STATES:
+        local_state = local_results[identity]["state"]
+        if local_state in _HARD_EXCLUDED_STATES:
             continue
         if job.source != JOB_RADAR_SOURCE or not _has_source_url(job):
             continue
+        if local_state == "closed":
+            if link_probe_module is None or allowed_hosts is None:
+                continue
+            try:
+                if link_probe_module._check_target(job, allowed_hosts) is None:
+                    continue
+            except Exception:  # noqa: BLE001 - 无法确认安全目标时保持本地关闭
+                continue
         batch.append(job)
         batch_identities.append(identity)
 
@@ -611,6 +750,7 @@ def assess_jobs(
         results=results,
         exec_methods=exec_methods,
         cache_methods=cache_methods,
+        local_states={identity: local_results[identity]["state"] for identity in batch_identities},
         active_methods=active_methods,
         cache=cache,
         force_refresh=force_refresh,
@@ -622,18 +762,35 @@ def assess_jobs(
             group = [job for job in probe_jobs if leader_methods.get(job.identity) == method]
             if group:
                 exec_jobs[method] = group
-        deadline = time.monotonic() + float(budget_seconds)
-        group_results = _run_probe_groups(exec_jobs, deadline=deadline)
         combined: dict[str, dict[str, str]] = {}
-        for method_result in group_results.values():
-            if isinstance(method_result, dict):
-                combined.update(method_result)
-        _merge_probe_results(
-            probe_jobs,
-            combined,
-            results=results,
-            leader_tokens=leader_tokens,
-        )
+        schedule_failed = False
+        try:
+            deadline = time.monotonic() + float(budget_seconds)
+            group_results = _run_probe_groups(exec_jobs, deadline=deadline)
+            for method_result in group_results.values():
+                if isinstance(method_result, dict):
+                    combined.update(method_result)
+        except Exception as error:  # noqa: BLE001 - 调度异常也必须结束所有 leader
+            schedule_failed = True
+            logger.warning(
+                "job_availability_schedule_failed category=%s",
+                type(error).__name__,
+            )
+        try:
+            _merge_probe_results(
+                probe_jobs,
+                combined,
+                results=results,
+                leader_tokens=leader_tokens,
+                cache_results=not schedule_failed,
+            )
+        finally:
+            # 正常完成后 abort 是幂等的；调度/解析中途异常时它负责释放仍在等待的 flight。
+            for _key, token in leader_tokens.values():
+                try:
+                    token.abort()
+                except Exception:  # noqa: BLE001 - 清理不能中断业务返回
+                    pass
 
     _wait_for_followers(
         followers,
@@ -645,4 +802,10 @@ def assess_jobs(
     _prefer_strong_cached(
         batch, results=results, cache=cache, active_methods=strong_methods
     )
+    for identity, local_entry in local_results.items():
+        if local_entry["state"] != "closed":
+            continue
+        current = results.get(identity)
+        if current is None or current.get("state") != "open":
+            results[identity] = local_entry
     return results

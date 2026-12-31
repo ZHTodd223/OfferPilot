@@ -12,6 +12,9 @@
 - 主文档只允许访问 ``OFFERPILOT_JOB_HOSTS`` 中的精确公开主机名，子资源与数据
   请求仅允许 HTTPS 公网地址，阻止内网/本地/凭据/非默认端口地址与 file/data 等
   非 HTTPS 协议；阻止图片、字体、视频资源；阻止 WebSocket；
+- 子资源目前只做公网 DNS 预检查，不能像静态层一样把浏览器实际连接固定到已校验
+  IP；默认拒绝启动，必须显式设置 ``OFFERPILOT_JOB_BROWSER_UNPINNED_NETWORK_ACK=1``
+  接受该残余风险；
 - 每个岗位使用全新无状态上下文，不读取个人浏览器配置、Cookie 或账号信息；
 - 只打开并读取页面，不点击申请、不提交表单、不绕过登录或验证码；
 - 每批最多 6 条，同时最多 2 个页面，整批受 ``budget_s`` 约束，超时后关闭页面。
@@ -42,6 +45,9 @@ MAX_BATCH = link_probe.MAX_BATCH
 MAX_PAGES = 2
 DEFAULT_BUDGET_S = 8.0
 BROWSER_EXECUTABLE_ENV = "OFFERPILOT_BROWSER_EXECUTABLE"
+# 当前浏览器子资源只做公网 DNS 预检查，无法像静态层一样把实际连接固定到已校验
+# 的公网 IP。默认拒绝执行；只有用户明确接受这一网络出口残余风险后才允许启动。
+BROWSER_UNPINNED_NETWORK_ACK_ENV = "OFFERPILOT_JOB_BROWSER_UNPINNED_NETWORK_ACK"
 
 _BLOCKED_RESOURCE_TYPES = frozenset({"image", "font", "media"})
 _CLEANUP_RESERVE_S = 0.35
@@ -200,6 +206,13 @@ def _load_playwright() -> Callable[[], Any] | None:
 def playwright_available() -> bool:
     """只读检查可选 Playwright 依赖是否可导入；不在检查时启动浏览器。"""
     return _load_playwright() is not None
+
+
+def unpinned_network_acknowledged() -> bool:
+    raw = os.environ.get(BROWSER_UNPINNED_NETWORK_ACK_ENV)
+    if raw is None:
+        return False
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _find_browser_executable() -> str | None:
@@ -1224,6 +1237,13 @@ def probe_browser_jobs(
     loader = _load_playwright()
     if loader is None:
         logger.warning("job_browser_probe_unavailable category=playwright_missing")
+        for target in accepted:
+            results[target.identity] = _skipped()
+        return results
+    if not unpinned_network_acknowledged():
+        logger.warning(
+            "job_browser_probe_refused category=unpinned_network_ack_required"
+        )
         for target in accepted:
             results[target.identity] = _skipped()
         return results

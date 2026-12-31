@@ -1,8 +1,8 @@
 # OfferPilot 精确岗位域名白名单（按 Job Radar 真实快照未关闭未过期岗位数整理）
 # 仅作为显式配置使用，不会自动信任数据库中的任意 URL。
-# 用法：设置 OFERPILOT_JOB_HOSTS_FILE 指向本文件（或复制后自行增删）。
+# 用法：设置 OFFERPILOT_JOB_HOSTS_FILE 指向本文件（或复制后自行增删）。
 # 只接受精确 DNS 主机名；不支持通配符、协议、路径、端口、IP 或 localhost。
-# 启用联网验证还需 OFERPILOT_JOB_CHECK=online；如需平台适配器再开启 OFERPILOT_JOB_PLATFORM_ENABLED=1。
+# 启用联网验证还需 OFFERPILOT_JOB_CHECK=online；如需平台适配器再开启 OFFERPILOT_JOB_PLATFORM_ENABLED=1。
 # 本清单来自历史快照统计，不代表这些主机当前均可访问或均已适配平台接口。
 
 # P1：TOP 1–10（精确主机，按快照岗位数排序）

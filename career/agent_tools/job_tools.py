@@ -34,6 +34,8 @@ from career.jobs.availability import (
     JOB_CHECK_LOCAL,
     JOB_CHECK_OFF,
     JOB_CHECK_ONLINE,
+    effective_availability,
+    job_for_effective_status,
     job_check_mode,
 )
 from career.jobs.models import Job, JobQuery, JobSearchResult, JobSearchStatus, RecruitType
@@ -503,6 +505,13 @@ def _search_job_check_notes(jobs: list[Job], *, day: date) -> tuple[str, str]:
     unverified_count = 0
     for job in jobs:
         entry = _job_check_entry(results, job.identity)
+        if job_check_mode() == JOB_CHECK_ONLINE:
+            effective = _job_check_entry(
+                {job.identity: effective_availability(job, today=day)},
+                job.identity,
+            )
+            if effective is not None:
+                entry = effective
         if entry is None:
             unverified_count += 1
             entry = _unverified_entry()
@@ -513,14 +522,22 @@ def _search_job_check_notes(jobs: list[Job], *, day: date) -> tuple[str, str]:
         for state in ("closed", "expired", "open", "suspect", "unknown")
         if counts[state]
     ]
-    summary = (
+    prefix = (
         "本地招聘状态初筛（未联网核实，不代表已确认在招）："
+        if job_check_mode() != JOB_CHECK_ONLINE
+        else "招聘状态提示（本次搜索未联网，仅读取本地规则与有效缓存）："
+    )
+    summary = (
+        prefix
         + "、".join(parts)
-        + "。仅依据来源状态与截止日期判断，在招情况仍需核实。"
+        + "。在招情况仍需核实，不代表已确认可投递。"
     )
     if unverified_count:
         summary += f" 其中 {unverified_count} 个岗位没有得到有效判定，本次未核实。"
-    return summary, "本地状态初筛：" + "；".join(details)
+    details_prefix = (
+        "本地状态初筛：" if job_check_mode() != JOB_CHECK_ONLINE else "状态提示："
+    )
+    return summary, details_prefix + "；".join(details)
 
 
 def _all_jobs_skipped_result(
@@ -801,62 +818,78 @@ def make_match_jobs_tool(
         mode = job_check_mode()
         kept_jobs = jobs
         skipped: list[dict[str, str]] = []
+        availability_entries: dict[str, dict[str, str]] = {}
         check_summary = ""
         check_message = ""
+        availability_failed = False
         if mode != JOB_CHECK_OFF:
             # 校验顺序与授权不变；只在真正调用匹配器之前做一次批量状态判定。
             assessments = _assess_job_availability(
                 jobs, day=reference_day, online=(mode == JOB_CHECK_ONLINE)
             )
             if assessments is None:
+                availability_failed = True
                 check_summary = (
                     "岗位招聘状态检查暂不可用，本次未核实各岗位在招情况，已按原有规则完成匹配。"
                 )
-            else:
-                kept_jobs = []
-                unverified_count = 0
-                for job in jobs:
-                    entry = _job_check_entry(assessments, job.identity)
-                    if entry is None:
-                        unverified_count += 1
-                        kept_jobs.append(job)
-                    elif entry["state"] in JOB_CHECK_EXCLUDED_STATES:
-                        skipped.append(
-                            {
-                                "identity": job.identity,
-                                "state": entry["state"],
-                                "reason": entry["reason"],
-                            }
-                        )
-                    else:
-                        kept_jobs.append(job)
-                if not kept_jobs:
-                    return _all_jobs_skipped_result(
-                        identities=identities,
-                        missing=missing,
-                        skipped=skipped,
-                        reference_day=reference_day,
-                        resume_confirmed_at=resume.confirmed_at.isoformat(),
+                assessments = {
+                    job.identity: effective_availability(
+                        job, today=reference_day
                     )
-                notes = []
-                if skipped:
-                    notes.append(
-                        f"已排除 {len(skipped)} 个已关闭或已过期的岗位，未计入硬条件判定。"
+                    for job in jobs
+                }
+            kept_jobs = []
+            unverified_count = 0
+            for job in jobs:
+                entry = _job_check_entry(assessments, job.identity)
+                if entry is None:
+                    unverified_count += 1
+                    kept_jobs.append(job)
+                elif entry["state"] in JOB_CHECK_EXCLUDED_STATES:
+                    skipped.append(
+                        {
+                            "identity": job.identity,
+                            "state": entry["state"],
+                            "reason": entry["reason"],
+                        }
                     )
-                if unverified_count:
-                    notes.append(
-                        f"有 {unverified_count} 个岗位没有得到有效状态判定，本次未核实。"
+                else:
+                    availability_entries[job.identity] = entry
+                    kept_jobs.append(
+                        job_for_effective_status(job, entry)
                     )
-                notes.append(
-                    "招聘状态未核实（仅依据来源状态、截止日期或链接结果初筛），"
-                    "硬条件通过不代表确认在招。"
+            if not kept_jobs:
+                return _all_jobs_skipped_result(
+                    identities=identities,
+                    missing=missing,
+                    skipped=skipped,
+                    reference_day=reference_day,
+                    resume_confirmed_at=resume.confirmed_at.isoformat(),
                 )
-                check_summary = " ".join(notes)
-                if skipped:
-                    check_message = "已排除岗位：" + "、".join(
-                        f"{item['identity']}（{JOB_CHECK_STATE_LABELS[item['state']]}）"
-                        for item in skipped
-                    )
+            notes = []
+            if skipped:
+                notes.append(
+                    f"已排除 {len(skipped)} 个已关闭或已过期的岗位，未计入硬条件判定。"
+                )
+            if unverified_count:
+                notes.append(
+                    f"有 {unverified_count} 个岗位没有得到有效状态判定，本次未核实。"
+                )
+            notes.append(
+                "招聘状态未核实（仅依据来源状态、截止日期或链接结果初筛），"
+                "硬条件通过不代表确认在招。"
+            )
+            check_summary = " ".join(notes)
+            if availability_failed:
+                check_summary = (
+                    "岗位招聘状态检查暂不可用，本次未核实各岗位在招情况；"
+                    + check_summary
+                )
+            if skipped:
+                check_message = "已排除岗位：" + "、".join(
+                    f"{item['identity']}（{JOB_CHECK_STATE_LABELS[item['state']]}）"
+                    for item in skipped
+                )
 
         try:
             batch = matching.match(resume, kept_jobs, as_of=reference_day)
@@ -866,7 +899,13 @@ def make_match_jobs_tool(
                 reason=ToolReason.SERVICE_ERROR,
             ).as_dict()
 
-        matches = [_match_summary(match) for match in batch.matches]
+        matches = []
+        for match in batch.matches:
+            summary = _match_summary(match)
+            entry = availability_entries.get(match.job.identity)
+            if entry is not None:
+                summary["availability"] = dict(entry)
+            matches.append(summary)
         failed_count = sum(1 for item in matches if not item["hard_pass"])
         passed_count = len(matches) - failed_count
         data = {
@@ -978,43 +1017,52 @@ def make_explain_job_match_tool(
         day = as_of()
         mode = job_check_mode()
         check_note = ""
+        explanation_job = job
+        availability_failed = False
         if mode != JOB_CHECK_OFF:
             # 在真正调用解释服务（可能触发模型请求）之前先核实选定岗位的招聘状态。
             assessments = _assess_job_availability(
                 [job], day=day, online=(mode == JOB_CHECK_ONLINE)
             )
             if assessments is None:
+                availability_failed = True
                 check_note = "岗位招聘状态检查暂不可用，本次未核实该岗位在招情况。"
-            else:
-                entry = _job_check_entry(assessments, job.identity)
-                if entry is None:
-                    check_note = (
-                        "该岗位没有得到有效状态判定，本次未核实是否仍在招，"
-                        "在招情况待核实。"
-                    )
-                elif entry["state"] in JOB_CHECK_EXCLUDED_STATES:
-                    label = _job_check_label(entry)
-                    return ToolResult.empty(
-                        f"该岗位{label}，已停止 AI 匹配解释，未调用模型。",
-                        data={
-                            "job_identity": identity,
-                            "availability": {
-                                "state": entry["state"],
-                                "link": entry["link"],
-                                "reason": entry["reason"],
-                            },
-                            "reason": ToolReason.EXPLANATION_NOT_REQUESTED.value,
+                assessments = {
+                    job.identity: effective_availability(job, today=day)
+                }
+            entry = _job_check_entry(assessments, job.identity)
+            if entry is None:
+                check_note = (
+                    "该岗位没有得到有效状态判定，本次未核实是否仍在招，"
+                    "在招情况待核实。"
+                )
+            elif entry["state"] in JOB_CHECK_EXCLUDED_STATES:
+                label = _job_check_label(entry)
+                return ToolResult.empty(
+                    f"该岗位{label}，已停止 AI 匹配解释，未调用模型。",
+                    data={
+                        "job_identity": identity,
+                        "availability": {
+                            "state": entry["state"],
+                            "link": entry["link"],
+                            "reason": entry["reason"],
                         },
-                        message=f"该岗位{label}，未调用解释模型，也未产生任何分析结论。",
-                    ).as_dict()
-                else:
+                        "reason": ToolReason.EXPLANATION_NOT_REQUESTED.value,
+                    },
+                    message=f"该岗位{label}，未调用解释模型，也未产生任何分析结论。",
+                ).as_dict()
+            else:
+                explanation_job = job_for_effective_status(job, entry)
+                if not availability_failed:
                     check_note = (
                         f"岗位状态提示：{_job_check_label(entry)}；"
                         "在招情况待核实，本次分析不代表已确认在招。"
                     )
 
         try:
-            result = explanation.explain(resume, job, as_of=day, consented=True)
+            result = explanation.explain(
+                resume, explanation_job, as_of=day, consented=True
+            )
         except MatchingConsentRequired:
             # 服务层自己又拦了一次：说明两层之间授权不一致，如实报告。
             return ToolResult.denied(
