@@ -24,7 +24,9 @@ import { useJobExploration } from "@/composables/useJobExploration";
 import { assistantApi } from "@/services/assistantApi";
 import { jobIdentity } from "@/services/jobsApi";
 import {
+  availabilityMeta,
   formatDateTime,
+  isAvailabilityClosed,
   MATCH_CATEGORY_META,
   MATCH_CATEGORY_ORDER,
   matchCounts,
@@ -155,10 +157,39 @@ function reusableMatch(item: JobItem): JobMatchItem | null {
   return match;
 }
 
+const excludedByRef = computed(() => {
+  const map = new Map<string, NonNullable<MatchBatchResponse["excluded"]>[number]>();
+  if (matchBatch.value?.is_current) {
+    for (const excluded of matchBatch.value.excluded ?? []) {
+      map.set(`${excluded.job_identity}:${excluded.snapshot_hash}`, excluded);
+    }
+  }
+  return map;
+});
+
 const itemsWithMatch = computed<JobItem[]>(() => baseItems.value.map((item) => {
   const match = reusableMatch(item);
-  if (!match) return item;
-  return { ...item, match_category: match.category, match_label: match.label, risk_flags: match.risk_flags };
+  if (match) {
+    return {
+      ...item,
+      match_category: match.category,
+      match_label: match.label,
+      risk_flags: match.risk_flags,
+      availability_state: match.item.availability_state ?? item.availability_state ?? null,
+      availability_reason: match.item.availability_reason ?? item.availability_reason ?? null,
+      availability_link: match.item.availability_link ?? item.availability_link ?? null,
+    };
+  }
+  const excluded = excludedByRef.value.get(`${jobIdentity(item)}:${item.snapshot_hash}`);
+  if (excluded) {
+    return {
+      ...item,
+      availability_state: excluded.state,
+      availability_reason: excluded.reason,
+      availability_link: excluded.link ?? item.availability_link ?? null,
+    };
+  }
+  return item;
 }));
 
 const priorityOrder = computed(() => matchBatch.value?.is_current ? matchBatch.value.matches.map((m) => jobIdentity(m.item)) : undefined);
@@ -173,6 +204,7 @@ const selectedItem = computed(() => filteredItems.value.find((item) => jobIdenti
 const selectedMatch = computed<JobMatchItem | null>(() => selectedItem.value ? reusableMatch(selectedItem.value) : null);
 const visibleCities = computed(() => showAllCities.value ? query.value.cities : query.value.cities.slice(0, 6));
 const warnings = computed(() => controller.searchResult?.warnings ?? []);
+const batchWarnings = computed(() => matchBatch.value?.is_current ? (matchBatch.value.warnings ?? []) : []);
 const trustedScopeCount = computed(() => itemsWithMatch.value.filter((item) => item.trusted).length);
 
 const scopeMatchNotice = computed(() => {
@@ -306,6 +338,10 @@ async function handoffToAssistant(purpose: "analysis" | "materials") {
   if (!item || handoffBusy.value) return;
   if (!item.trusted || !item.snapshot_hash) {
     controller.error = "该岗位缺少可信来源记录，请重新搜索或人工核验导入后再交接。";
+    return;
+  }
+  if (isAvailabilityClosed(item)) {
+    controller.error = "该岗位已关闭或超过截止日期，不能发起 AI 深度分析或准备投递材料；仍可查看详情与保留收藏记录。";
     return;
   }
   handoffBusy.value = true;
@@ -442,6 +478,7 @@ function cityButtonText() {
         </div>
 
         <p v-if="scopeMatchNotice" class="mt-1.5 truncate text-[10px] text-[#16855A]" :title="scopeMatchNotice">{{ scopeMatchNotice }}</p>
+        <p v-for="(warning, index) in batchWarnings" :key="index" class="mt-1.5 text-[10px] text-[#B26A16]" data-testid="jobs-match-warning">{{ warning }}</p>
         <p v-if="matchNotice" class="mt-1.5 text-[10px] text-[#C53B3B]">{{ matchNotice }}</p>
         <p v-if="controller.error" class="mt-1.5 text-[10px] text-[#C53B3B]">{{ controller.error }}</p>
         <p v-if="controller.notice" class="mt-1.5 text-[10px] text-[#16855A]">{{ controller.notice }}</p>
@@ -514,6 +551,9 @@ function cityButtonText() {
               <p class="mt-1 text-[11px] font-normal text-[#8A8EA4]">{{ item.job.description?.match(/薪资[:：]\s*([^\n]{1,40})/)?.[1]?.trim() || "薪资：来源未提供" }}</p>
               <div class="mt-1 flex flex-wrap gap-1">
                 <span v-for="skill in item.skill_tags.slice(0, 3)" :key="skill" class="rounded-[5px] bg-[#F1F2F8] px-1.5 py-0.5 text-[10px] text-[#6B7088]">{{ skill }}</span>
+              </div>
+              <div v-if="availabilityMeta(item)" class="mt-1">
+                <span class="inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium" :class="availabilityMeta(item)?.className" data-testid="job-availability-badge">{{ availabilityMeta(item)?.label }}</span>
               </div>
               <div class="mt-1.5 flex flex-wrap items-center justify-between gap-1 text-[10px] text-[#8A8EA4]">
                 <span>{{ item.source_label }} · {{ item.origin === "manual_import" ? "手动导入" : item.snapshot_kind === "historical_snapshot" ? "历史快照" : "实时搜索" }}</span>

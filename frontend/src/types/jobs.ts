@@ -4,6 +4,8 @@ export type JobSourceKey = "job_radar" | "offerdao";
 export type MatchCategory = "condition_match" | "needs_review" | "hard_mismatch" | "unmatched";
 export type SortMode = "match_priority" | "original";
 export type ResultTab = "search" | "favorites";
+export type JobAvailabilityState = "closed" | "expired" | "suspect" | "unknown";
+export type JobAvailabilityLink = "missing" | "unchecked" | "reachable" | "broken" | "restricted" | "error";
 
 export interface Job {
   source: string;
@@ -52,6 +54,9 @@ export interface JobItem {
   match_label: string;
   trusted: boolean;
   risk_flags: string[];
+  availability_state?: JobAvailabilityState | null;
+  availability_reason?: string | null;
+  availability_link?: JobAvailabilityLink | null;
 }
 
 export interface SourceSearchStatus {
@@ -115,6 +120,14 @@ export interface JobMatchItem {
   original_index: number;
 }
 
+export interface MatchExcludedJob {
+  job_identity: string;
+  snapshot_hash: string;
+  state: "closed" | "expired";
+  reason: string;
+  link?: JobAvailabilityLink | null;
+}
+
 export interface MatchBatchResponse {
   batch_id: string;
   scope: "search" | "favorites";
@@ -124,6 +137,8 @@ export interface MatchBatchResponse {
   counts: Record<MatchCategory, number>;
   matches: JobMatchItem[];
   job_refs: JobReference[];
+  excluded?: MatchExcludedJob[];
+  warnings?: string[];
   is_current: boolean;
   stale_reason: string | null;
 }
