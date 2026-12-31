@@ -18,7 +18,6 @@ import codecs
 import ipaddress
 import logging
 import math
-import os
 import queue
 import re
 import socket
@@ -33,6 +32,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpcore
 import httpx
 
+from career.jobs import availability as _job_config
 from career.jobs.models import Job
 
 MAX_BATCH = 6
@@ -41,7 +41,7 @@ MAX_PER_HOST = 1
 # 进程内同时存活的探测线程上限：连续多批调用或超时线程尚未退出时不再无界累积。
 _WORKER_SLOTS = threading.BoundedSemaphore(MAX_GLOBAL_CONCURRENCY)
 MAX_HTML_BYTES = 512 * 1024
-ALLOWED_HOSTS_ENV = "OFFERPILOT_JOB_HOSTS"
+ALLOWED_HOSTS_ENV = _job_config.JOB_ALLOWED_HOSTS_ENV
 _HTML_CONTENT_TYPES = ("text/html", "application/xhtml+xml")
 _USER_AGENT = "CareerFlow-JobProbe/0.1"
 _PROBE_THREAD_FLAG = "_careerflow_job_probe_worker"
@@ -91,39 +91,17 @@ _install_log_filter()
 # ---------------------------------------------------------------------------
 # 资格检查
 # ---------------------------------------------------------------------------
-_HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _URL_SPACE_OR_CONTROL_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 
 
 def _valid_hostname(host: str) -> bool:
-    """只接受普通 DNS 主机名，拒绝 IP 字面量、localhost 与模糊写法。"""
-    if not host or len(host) > 253 or host.endswith("."):
-        return False
-    if ":" in host or "%" in host:
-        return False
-    try:
-        ipaddress.ip_address(host)
-        return False
-    except ValueError:
-        pass
-    if host == "localhost" or host.endswith(".localhost"):
-        return False
-    if host.replace(".", "").isdigit():
-        return False
-    labels = host.split(".")
-    if any(not _HOST_LABEL_RE.fullmatch(label) for label in labels):
-        return False
-    return True
+    """只接受普通 DNS 主机名，拒绝 IP 字面量、通配符、localhost 与模糊写法。"""
+    return _job_config.valid_job_hostname(host)
 
 
 def _allowed_hosts() -> frozenset[str]:
-    raw = os.environ.get(ALLOWED_HOSTS_ENV, "")
-    hosts: set[str] = set()
-    for item in raw.split(","):
-        host = item.strip().lower()
-        if host and _valid_hostname(host):
-            hosts.add(host)
-    return frozenset(hosts)
+    """精确域名白名单统一从 availability 读取，支持本地审核配置文件。"""
+    return _job_config.job_allowed_hosts()
 
 
 @dataclass(frozen=True)

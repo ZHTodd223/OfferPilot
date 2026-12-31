@@ -224,6 +224,7 @@ def fake_http_transport(requests_log: list[str], *, error: Exception | None = No
 
 class DayJobIntegrationTests(unittest.TestCase):
     def setUp(self):
+        availability.clear_validation_cache()
         self.store = ToolSessionStore()
         self.state = self.store.for_session(SESSION_ID)
         self.addCleanup(self.store.clear)

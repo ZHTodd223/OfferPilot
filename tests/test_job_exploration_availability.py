@@ -147,6 +147,7 @@ def mock_transport(requests_log: list[str], *, error: Exception | None = None) -
 
 class JobExplorationAvailabilityTests(unittest.TestCase):
     def setUp(self):
+        availability.clear_validation_cache()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.registry = TrustedJobRegistry(Path(self.tmp.name) / "trusted.json")

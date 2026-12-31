@@ -15,7 +15,6 @@
 """
 import importlib
 import logging
-import os
 from datetime import date
 from typing import Callable
 
@@ -28,6 +27,14 @@ from career.agent_tools.session_state import (
     ToolSessionState,
     ToolSessionStore,
     today,
+)
+from career.jobs.availability import (
+    JOB_CHECK_DEFAULT,
+    JOB_CHECK_ENV,
+    JOB_CHECK_LOCAL,
+    JOB_CHECK_OFF,
+    JOB_CHECK_ONLINE,
+    job_check_mode,
 )
 from career.jobs.models import Job, JobQuery, JobSearchResult, JobSearchStatus, RecruitType
 from career.jobs.service import SOURCE_LABELS, JobService
@@ -97,14 +104,8 @@ EXPLANATION_STATUS_LABELS = {
 # 不是工具参数：模型没有机会改它，也就不能跨对话读取别人的岗位结果。
 SESSION_CONFIG_KEY = "careerflow_session_id"
 
-# 岗位招聘状态检测开关：off 保持原逻辑；local 为默认值，只做本地规则判定；
-# online 才允许对白名单域名做网页探测。非法值统一回落 local。
-JOB_CHECK_ENV = "OFFERPILOT_JOB_CHECK"
-JOB_CHECK_OFF = "off"
-JOB_CHECK_LOCAL = "local"
-JOB_CHECK_ONLINE = "online"
-JOB_CHECK_DEFAULT = JOB_CHECK_LOCAL
-
+# 岗位招聘状态检测开关统一由 career.jobs.availability 读取；
+# 这里保留原有常量名以兼容现有调用方与测试。
 # 只展示固定状态/原因/链接标签；A、B 返回的短码之外的任何网页文本都不进入工具输出。
 JOB_CHECK_STATE_LABELS = {
     "closed": "已关闭",
@@ -420,17 +421,6 @@ def _source_failure_reason(results: dict[str, JobSearchResult]) -> ToolReason:
 # --------------------------------------------------------------------------
 # 岗位招聘状态检测接入（AI-C）
 # --------------------------------------------------------------------------
-
-
-def job_check_mode() -> str:
-    """读取岗位招聘状态检测开关：off / local（默认）/ online，非法值回落 local。"""
-    raw = os.environ.get(JOB_CHECK_ENV)
-    if raw is None:
-        return JOB_CHECK_DEFAULT
-    mode = raw.strip().lower()
-    if mode in (JOB_CHECK_OFF, JOB_CHECK_LOCAL, JOB_CHECK_ONLINE):
-        return mode
-    return JOB_CHECK_DEFAULT
 
 
 logger = logging.getLogger(__name__)

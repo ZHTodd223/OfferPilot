@@ -1,0 +1,664 @@
+"""岗位验证缓存与统一配置测试。
+
+全部使用合成 Job、测试替身与本地临时配置文件；不访问网络、数据库或真实模型。
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import threading
+import time
+import types
+import unittest
+from contextlib import contextmanager
+from datetime import date
+from pathlib import Path
+from unittest.mock import patch
+
+from career.agent_tools import job_tools
+from career.jobs import availability, exploration_service, link_probe, validation_cache
+from career.jobs.models import Job, JobStatus, RecruitType
+from career.jobs.validation_cache import (
+    CACHE_RULE_VERSION,
+    DETECTION_METHOD_BROWSER,
+    DETECTION_METHOD_STATIC_HTTP,
+    TTL_HTTP_GONE,
+    TTL_NETWORK_ERROR,
+    TTL_PAGE_CLOSED,
+    TTL_UNDECIDABLE,
+    ValidationCache,
+    job_content_fingerprint,
+    make_validation_cache_key,
+    ttl_for_probe_result,
+)
+
+TODAY = date(2026, 12, 30)
+HOST = "radar.example.invalid"
+CONFIG_ENV_KEYS = (
+    "OFFERPILOT_JOB_CHECK",
+    "OFFERPILOT_JOB_BROWSER_ENABLED",
+    "OFFERPILOT_JOB_PLATFORM_ENABLED",
+    "OFFERPILOT_JOB_HOSTS",
+    "OFFERPILOT_JOB_HOSTS_FILE",
+)
+PAGE_CLOSED = {"state": "closed", "link": "reachable", "reason": "page_closed"}
+UNVERIFIED = {"state": "unknown", "link": "reachable", "reason": "unverified"}
+SKIPPED = {"state": "unknown", "link": "unchecked", "reason": "skipped"}
+
+
+def make_job(
+    source: str = "job_radar", source_job_id: str = "cache-1", **overrides: object
+) -> Job:
+    values: dict[str, object] = {
+        "source": source,
+        "source_job_id": source_job_id,
+        "title": "合成缓存岗位",
+        "company": "合成缓存公司",
+        "cities": ["杭州"],
+        "recruit_types": [RecruitType.INTERN],
+        "description": "合成岗位职责正文",
+        "requirements": "合成任职要求",
+        "status": JobStatus.LISTED,
+        "source_url": f"https://{HOST}/{source.replace('_', '-')}/{source_job_id}",
+    }
+    values.update(overrides)
+    return Job(**values)
+
+
+@contextmanager
+def clean_env(values: dict[str, str]):
+    """隔离配置环境变量，避免外部配置污染测试。"""
+    saved = {key: os.environ.get(key) for key in CONFIG_ENV_KEYS}
+    for key in CONFIG_ENV_KEYS:
+        os.environ.pop(key, None)
+    try:
+        os.environ.update(values)
+        yield
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
+@contextmanager
+def probe_stub(handler):
+    module = types.ModuleType("career.jobs.link_probe")
+    module.probe_jobs = handler
+    with patch.dict(sys.modules, {"career.jobs.link_probe": module}):
+        yield
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self._lock = threading.Lock()
+
+    def __call__(self) -> float:
+        with self._lock:
+            return self.now
+
+    def advance(self, seconds: float) -> None:
+        with self._lock:
+            self.now += seconds
+
+
+def make_key(job: Job | None = None, **kwargs):
+    return make_validation_cache_key(job or make_job(), **kwargs)
+
+
+class ValidationCacheUnitTests(unittest.TestCase):
+    def test_cache_key_covers_all_required_components(self) -> None:
+        base_job = make_job(source="offerdao", source_job_id="88#0", source_url=f"https://{HOST}/post/88")
+        base = make_validation_cache_key(base_job)
+        self.assertIsInstance(base, validation_cache.ValidationCacheKey)
+        self.assertEqual(base.rule_version, CACHE_RULE_VERSION)
+        self.assertEqual(
+            make_validation_cache_key(base_job.model_copy(deep=True)), base
+        )
+        # 不同来源即使岗位 ID、链接与正文相同也必须隔离。
+        self.assertNotEqual(
+            make_validation_cache_key(base_job.model_copy(update={"source": "job_radar"})),
+            base,
+        )
+        # OfferDao 同帖不同子岗位必须隔离。
+        self.assertNotEqual(
+            make_validation_cache_key(base_job.model_copy(update={"source_job_id": "88#1"})),
+            base,
+        )
+        # URL、岗位内容、检测方式、规则版本变化都必须重新验证。
+        self.assertNotEqual(
+            make_validation_cache_key(base_job.model_copy(update={"source_url": f"https://{HOST}/post/99"})),
+            base,
+        )
+        self.assertNotEqual(
+            make_validation_cache_key(base_job.model_copy(update={"description": "新的岗位正文"})),
+            base,
+        )
+        self.assertNotEqual(
+            make_validation_cache_key(
+                base_job, detection_method=DETECTION_METHOD_BROWSER
+            ),
+            base,
+        )
+        self.assertNotEqual(
+            make_validation_cache_key(base_job, rule_version="future-rule"),
+            base,
+        )
+
+    def test_cache_key_does_not_store_raw_job_content(self) -> None:
+        job = make_job(description="隐私正文-MARKER-<div>HTML</div>")
+        key = make_validation_cache_key(job)
+        rendered = repr(key)
+        self.assertNotIn("隐私正文", rendered)
+        self.assertNotIn("MARKER", rendered)
+        self.assertNotIn("<div>", rendered)
+        self.assertEqual(len(job_content_fingerprint(job)), 64)
+
+    def test_cache_hit_and_ttl_expiration(self) -> None:
+        clock = FakeClock()
+        cache = ValidationCache(capacity=10, clock=clock)
+        key = make_key()
+        cache.set(key, PAGE_CLOSED, 10)
+        hit = cache.get(key)
+        self.assertEqual(hit, PAGE_CLOSED)
+        hit["state"] = "expired"
+        self.assertEqual(cache.get(key), PAGE_CLOSED)
+        clock.advance(9.5)
+        self.assertEqual(cache.get(key), PAGE_CLOSED)
+        clock.advance(0.5)
+        self.assertIsNone(cache.get(key))
+        self.assertEqual(len(cache), 0)
+
+    def test_capacity_limit_evicts_least_recently_used(self) -> None:
+        clock = FakeClock()
+        cache = ValidationCache(capacity=2, clock=clock)
+        key_a = make_key(make_job(source_job_id="A"))
+        key_b = make_key(make_job(source_job_id="B"))
+        key_c = make_key(make_job(source_job_id="C"))
+        cache.set(key_a, PAGE_CLOSED, 60)
+        cache.set(key_b, PAGE_CLOSED, 60)
+        self.assertEqual(cache.get(key_a), PAGE_CLOSED)
+        cache.set(key_c, PAGE_CLOSED, 60)
+        self.assertIsNone(cache.get(key_b))
+        self.assertEqual(cache.get(key_a), PAGE_CLOSED)
+        self.assertEqual(cache.get(key_c), PAGE_CLOSED)
+        self.assertEqual(len(cache), 2)
+
+    def test_ttl_policy_matches_business_requirements(self) -> None:
+        self.assertEqual(validation_cache.DEFAULT_CAPACITY, 2000)
+        self.assertEqual(ttl_for_probe_result(PAGE_CLOSED), 6 * 3600)
+        self.assertEqual(TTL_PAGE_CLOSED, 6 * 3600)
+        for reason in ("http_404", "http_410"):
+            self.assertEqual(
+                ttl_for_probe_result({"state": "suspect", "link": "broken", "reason": reason}),
+                TTL_HTTP_GONE,
+            )
+        self.assertEqual(TTL_HTTP_GONE, 30 * 60)
+        self.assertEqual(
+            ttl_for_probe_result({"state": "unknown", "link": "error", "reason": "probe_error"}),
+            TTL_NETWORK_ERROR,
+        )
+        self.assertEqual(TTL_NETWORK_ERROR, 5 * 60)
+        for entry in (UNVERIFIED, {"state": "unknown", "link": "restricted", "reason": "restricted"}):
+            self.assertEqual(ttl_for_probe_result(entry), TTL_UNDECIDABLE)
+        self.assertEqual(TTL_UNDECIDABLE, 15 * 60)
+        self.assertEqual(ttl_for_probe_result(SKIPPED), 0)
+        self.assertEqual(ttl_for_probe_result({"state": "closed", "link": "reachable", "reason": "source_closed"}), 0)
+
+    def test_disabled_cache_never_reads_or_writes(self) -> None:
+        cache = ValidationCache(capacity=2, enabled=False)
+        key = make_key()
+        cache.set(key, PAGE_CLOSED, 60)
+        self.assertIsNone(cache.get(key))
+        cached, token = cache.acquire(key)
+        self.assertIsNone(cached)
+        self.assertIsNone(token)
+
+    def test_singleflight_token_wakes_followers(self) -> None:
+        cache = ValidationCache(capacity=2)
+        key = make_key()
+        cached, leader = cache.acquire(key)
+        self.assertIsNone(cached)
+        self.assertIsNotNone(leader)
+        assert leader is not None
+        self.assertTrue(leader.leader)
+        cached, follower = cache.acquire(key)
+        self.assertIsNone(cached)
+        self.assertIsNotNone(follower)
+        assert follower is not None
+        self.assertFalse(follower.leader)
+        leader.finish(PAGE_CLOSED, 60)
+        self.assertEqual(follower.wait(timeout=1.0), PAGE_CLOSED)
+        self.assertEqual(cache.get(key), PAGE_CLOSED)
+
+
+class AvailabilityCacheIntegrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        availability.clear_validation_cache()
+
+    def tearDown(self) -> None:
+        availability.clear_validation_cache()
+
+    def test_online_cache_hit_and_off_local_modes_bypass_cache(self) -> None:
+        job = make_job(source_job_id="mode-1")
+        calls: list[str] = []
+
+        def probe(batch, *, budget_s):
+            calls.append("probe")
+            return {item.identity: dict(PAGE_CLOSED) for item in batch}
+
+        with probe_stub(probe):
+            with clean_env({"OFFERPILOT_JOB_CHECK": "online"}):
+                first = availability.assess_jobs([job], today=TODAY, online=True)
+                second = availability.assess_jobs([job], today=TODAY, online=True)
+            self.assertEqual(first[job.identity], PAGE_CLOSED)
+            self.assertEqual(second[job.identity], PAGE_CLOSED)
+            self.assertEqual(len(calls), 1)
+
+            # local 模式不读取网页缓存；即使显式传入 online=True 也不得复用缓存。
+            with clean_env({"OFFERPILOT_JOB_CHECK": "local"}):
+                local_only = availability.assess_jobs([job], today=TODAY, online=False)
+                self.assertEqual(
+                    local_only[job.identity],
+                    {"state": "unknown", "link": "unchecked", "reason": "unverified"},
+                )
+                self.assertEqual(len(calls), 1)
+                local_result = availability.assess_jobs([job], today=TODAY, online=True)
+            self.assertEqual(local_result[job.identity], PAGE_CLOSED)
+            self.assertEqual(len(calls), 2)
+
+            # off 模式同样不得借助缓存冒充最新结果。
+            with clean_env({"OFFERPILOT_JOB_CHECK": "off"}):
+                off_result = availability.assess_jobs([job], today=TODAY, online=True)
+            self.assertEqual(off_result[job.identity], PAGE_CLOSED)
+            self.assertEqual(len(calls), 3)
+
+    def test_cache_expiry_triggers_revalidation(self) -> None:
+        clock = FakeClock()
+        cache = ValidationCache(capacity=10, clock=clock)
+        job = make_job(source_job_id="expiry-1")
+        calls = 0
+
+        def probe(batch, *, budget_s):
+            nonlocal calls
+            calls += 1
+            entry = PAGE_CLOSED if calls == 1 else UNVERIFIED
+            return {item.identity: dict(entry) for item in batch}
+
+        with patch.object(availability, "_VALIDATION_CACHE", cache):
+            with probe_stub(probe):
+                with clean_env({"OFFERPILOT_JOB_CHECK": "online"}):
+                    first = availability.assess_jobs([job], today=TODAY, online=True)
+                    clock.advance(TTL_PAGE_CLOSED - 1)
+                    hit = availability.assess_jobs([job], today=TODAY, online=True)
+                    clock.advance(1)
+                    expired = availability.assess_jobs([job], today=TODAY, online=True)
+        self.assertEqual(first[job.identity], PAGE_CLOSED)
+        self.assertEqual(hit[job.identity], PAGE_CLOSED)
+        self.assertEqual(expired[job.identity], UNVERIFIED)
+        self.assertEqual(calls, 2)
+
+    def test_same_job_concurrent_validation_is_deduplicated(self) -> None:
+        job = make_job(source_job_id="concurrent-1")
+        calls = 0
+        lock = threading.Lock()
+        started = threading.Event()
+        release = threading.Event()
+
+        def probe(batch, *, budget_s):
+            nonlocal calls
+            with lock:
+                calls += 1
+            started.set()
+            release.wait(timeout=2.0)
+            return {item.identity: dict(PAGE_CLOSED) for item in batch}
+
+        barrier = threading.Barrier(2)
+        results: list[dict[str, dict[str, str]]] = []
+        errors: list[BaseException] = []
+
+        def worker() -> None:
+            try:
+                barrier.wait(timeout=2.0)
+                results.append(availability.assess_jobs([job], today=TODAY, online=True))
+            except BaseException as error:  # noqa: BLE001 - 线程测试收集异常
+                errors.append(error)
+
+        with probe_stub(probe):
+            with clean_env({"OFFERPILOT_JOB_CHECK": "online"}):
+                first = threading.Thread(target=worker)
+                second = threading.Thread(target=worker)
+                first.start()
+                second.start()
+                self.assertTrue(started.wait(timeout=2.0))
+                time.sleep(0.1)
+                release.set()
+                first.join(timeout=3.0)
+                second.join(timeout=3.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(calls, 1)
+        self.assertEqual(len(results), 2)
+        for result in results:
+            self.assertEqual(result[job.identity], PAGE_CLOSED)
+
+    def test_different_sources_and_offerdao_subjobs_use_separate_entries(self) -> None:
+        radar = make_job(
+            source="job_radar",
+            source_job_id="88#0",
+            source_url=f"https://{HOST}/shared/88",
+        )
+        offerdao = make_job(
+            source="offerdao",
+            source_job_id="88#0",
+            source_url=f"https://{HOST}/shared/88",
+        )
+        subjob = make_job(
+            source="offerdao",
+            source_job_id="88#1",
+            source_url=f"https://{HOST}/shared/88",
+        )
+        cache = ValidationCache(capacity=10)
+        cache.set(make_validation_cache_key(radar), PAGE_CLOSED, 60)
+        self.assertIsNone(cache.get(make_validation_cache_key(offerdao)))
+        self.assertIsNone(cache.get(make_validation_cache_key(subjob)))
+        cache.set(make_validation_cache_key(offerdao), PAGE_CLOSED, 60)
+        self.assertIsNone(cache.get(make_validation_cache_key(subjob)))
+        self.assertEqual(
+            cache.get(make_validation_cache_key(radar)), PAGE_CLOSED
+        )
+        self.assertEqual(
+            cache.get(make_validation_cache_key(offerdao)), PAGE_CLOSED
+        )
+
+    def test_url_change_triggers_revalidation(self) -> None:
+        job = make_job(source_job_id="url-change")
+        changed = job.model_copy(
+            update={"source_url": f"https://{HOST}/radar/job-radar/other"}
+        )
+        calls = 0
+
+        def probe(batch, *, budget_s):
+            nonlocal calls
+            calls += 1
+            entry = PAGE_CLOSED if calls == 1 else UNVERIFIED
+            return {item.identity: dict(entry) for item in batch}
+
+        with probe_stub(probe):
+            with clean_env({"OFFERPILOT_JOB_CHECK": "online"}):
+                first = availability.assess_jobs([job], today=TODAY, online=True)
+                second = availability.assess_jobs([changed], today=TODAY, online=True)
+                third = availability.assess_jobs([job], today=TODAY, online=True)
+        self.assertEqual(first[job.identity], PAGE_CLOSED)
+        self.assertEqual(second[changed.identity], UNVERIFIED)
+        self.assertEqual(third[job.identity], PAGE_CLOSED)
+        self.assertEqual(calls, 2)
+
+    def test_content_change_triggers_revalidation(self) -> None:
+        job = make_job(source_job_id="content-change", title="原标题")
+        changed = job.model_copy(update={"title": "新标题", "requirements": "全新要求"})
+        calls = 0
+
+        def probe(batch, *, budget_s):
+            nonlocal calls
+            calls += 1
+            entry = PAGE_CLOSED if calls == 1 else UNVERIFIED
+            return {item.identity: dict(entry) for item in batch}
+
+        with probe_stub(probe):
+            with clean_env({"OFFERPILOT_JOB_CHECK": "online"}):
+                first = availability.assess_jobs([job], today=TODAY, online=True)
+                second = availability.assess_jobs([changed], today=TODAY, online=True)
+                third = availability.assess_jobs([changed], today=TODAY, online=True)
+        self.assertEqual(first[job.identity], PAGE_CLOSED)
+        self.assertEqual(second[changed.identity], UNVERIFIED)
+        self.assertEqual(third[changed.identity], UNVERIFIED)
+        self.assertEqual(calls, 2)
+
+    def test_deadline_cross_day_and_local_closed_always_recomputed(self) -> None:
+        job = make_job(source_job_id="deadline-1", deadline=TODAY)
+        calls: list[str] = []
+
+        def probe(batch, *, budget_s):
+            calls.append("probe")
+            return {item.identity: dict(UNVERIFIED) for item in batch}
+
+        with probe_stub(probe):
+            with clean_env({"OFFERPILOT_JOB_CHECK": "online"}):
+                first = availability.assess_jobs([job], today=TODAY, online=True)
+                next_day = availability.assess_jobs(
+                    [job], today=date(2026, 12, 31), online=True
+                )
+                closed_job = job.model_copy(update={"status": JobStatus.CLOSED})
+                closed_result = availability.assess_jobs(
+                    [closed_job], today=date(2026, 12, 31), online=True
+                )
+        self.assertEqual(first[job.identity], UNVERIFIED)
+        self.assertEqual(
+            next_day[job.identity],
+            {"state": "expired", "link": "unchecked", "reason": "deadline_passed"},
+        )
+        self.assertEqual(
+            closed_result[closed_job.identity],
+            {"state": "closed", "link": "unchecked", "reason": "source_closed"},
+        )
+        self.assertEqual(calls, ["probe"])
+
+    def test_weak_detection_result_does_not_block_stronger_method(self) -> None:
+        job = make_job(source_job_id="weak-strong")
+        calls = 0
+
+        def probe(batch, *, budget_s):
+            nonlocal calls
+            calls += 1
+            entry = UNVERIFIED if calls == 1 else PAGE_CLOSED
+            return {item.identity: dict(entry) for item in batch}
+
+        with probe_stub(probe):
+            with clean_env({"OFFERPILOT_JOB_CHECK": "online"}):
+                weak = availability.assess_jobs(
+                    [job],
+                    today=TODAY,
+                    online=True,
+                    detection_method=DETECTION_METHOD_STATIC_HTTP,
+                )
+                strong = availability.assess_jobs(
+                    [job],
+                    today=TODAY,
+                    online=True,
+                    detection_method=DETECTION_METHOD_BROWSER,
+                )
+                weak_again = availability.assess_jobs(
+                    [job],
+                    today=TODAY,
+                    online=True,
+                    detection_method=DETECTION_METHOD_STATIC_HTTP,
+                )
+        self.assertEqual(weak[job.identity], UNVERIFIED)
+        self.assertEqual(strong[job.identity], PAGE_CLOSED)
+        self.assertEqual(weak_again[job.identity], UNVERIFIED)
+        self.assertEqual(calls, 2)
+
+    def test_skipped_result_is_not_cached(self) -> None:
+        job = make_job(source_job_id="skipped-1")
+        calls = 0
+
+        def probe(batch, *, budget_s):
+            nonlocal calls
+            calls += 1
+            return {item.identity: dict(SKIPPED) for item in batch}
+
+        with probe_stub(probe):
+            with clean_env({"OFFERPILOT_JOB_CHECK": "online"}):
+                first = availability.assess_jobs([job], today=TODAY, online=True)
+                second = availability.assess_jobs([job], today=TODAY, online=True)
+        self.assertEqual(first[job.identity], SKIPPED)
+        self.assertEqual(second[job.identity], SKIPPED)
+        self.assertEqual(calls, 2)
+
+    def test_cache_value_contains_only_fixed_short_codes(self) -> None:
+        job = make_job(source_job_id="short-codes", description="原始正文不应进入缓存")
+
+        def probe(batch, *, budget_s):
+            return {item.identity: dict(PAGE_CLOSED) for item in batch}
+
+        with probe_stub(probe):
+            with clean_env({"OFFERPILOT_JOB_CHECK": "online"}):
+                availability.assess_jobs([job], today=TODAY, online=True)
+        key = make_validation_cache_key(job)
+        cached = availability.get_validation_cache().get(key)
+        self.assertEqual(cached, PAGE_CLOSED)
+        self.assertEqual(set(cached or {}), {"state", "link", "reason"})
+
+    def test_cache_exception_degrades_without_breaking_validation(self) -> None:
+        job = make_job(source_job_id="cache-error")
+        calls: list[str] = []
+
+        def probe(batch, *, budget_s):
+            calls.append("probe")
+            return {item.identity: dict(PAGE_CLOSED) for item in batch}
+
+        class BrokenCache:
+            def acquire(self, key):
+                raise RuntimeError("cache-secret-token")
+
+            def discard(self, key):
+                pass
+
+        with probe_stub(probe):
+            with clean_env({"OFFERPILOT_JOB_CHECK": "online"}):
+                with patch.object(
+                    availability, "get_validation_cache", return_value=BrokenCache()
+                ):
+                    with self.assertLogs("career.jobs.availability", level="WARNING") as logs:
+                        result = availability.assess_jobs([job], today=TODAY, online=True)
+        self.assertEqual(result[job.identity], PAGE_CLOSED)
+        self.assertEqual(calls, ["probe"])
+        text = "\n".join(logs.output)
+        self.assertIn("job_availability_cache_failed category=RuntimeError", text)
+        self.assertNotIn("cache-secret-token", text)
+
+    def test_cache_store_failure_keeps_probe_result(self) -> None:
+        job = make_job(source_job_id="store-error")
+        cache = ValidationCache(capacity=10)
+
+        def probe(batch, *, budget_s):
+            return {item.identity: dict(PAGE_CLOSED) for item in batch}
+
+        with patch.object(availability, "_VALIDATION_CACHE", cache):
+            with patch.object(cache, "set", side_effect=RuntimeError("store failed")):
+                with probe_stub(probe):
+                    with clean_env({"OFFERPILOT_JOB_CHECK": "online"}):
+                        with self.assertLogs("career.jobs.validation_cache", level="WARNING") as logs:
+                            result = availability.assess_jobs([job], today=TODAY, online=True)
+        self.assertEqual(result[job.identity], PAGE_CLOSED)
+        self.assertIn("validation_cache_store_failed category=RuntimeError", "\n".join(logs.output))
+
+
+class UnifiedConfigTests(unittest.TestCase):
+    def test_agent_and_web_share_the_same_mode_reader(self) -> None:
+        self.assertIs(job_tools.job_check_mode, availability.job_check_mode)
+        self.assertIs(exploration_service.job_check_mode, availability.job_check_mode)
+        cases = (
+            (None, "local"),
+            ("off", "off"),
+            ("local", "local"),
+            ("online", "online"),
+            (" ONLINE ", "online"),
+            ("invalid-value", "local"),
+            ("", "local"),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                values = {} if raw is None else {"OFFERPILOT_JOB_CHECK": raw}
+                with clean_env(values):
+                    self.assertEqual(availability.job_check_mode(), expected)
+                    self.assertEqual(job_tools.job_check_mode(), expected)
+                    self.assertEqual(exploration_service.job_check_mode(), expected)
+
+    def test_browser_and_platform_switches_default_off(self) -> None:
+        with clean_env({}):
+            self.assertFalse(availability.job_browser_enabled())
+            self.assertFalse(availability.job_platform_enabled())
+        for raw, expected in (
+            ("true", True),
+            ("TRUE", True),
+            ("1", True),
+            ("yes", True),
+            ("on", True),
+            ("false", False),
+            ("0", False),
+            ("", False),
+            ("unexpected", False),
+        ):
+            with self.subTest(raw=raw):
+                with clean_env(
+                    {
+                        "OFFERPILOT_JOB_BROWSER_ENABLED": raw,
+                        "OFFERPILOT_JOB_PLATFORM_ENABLED": raw,
+                    }
+                ):
+                    self.assertEqual(availability.job_browser_enabled(), expected)
+                    self.assertEqual(availability.job_platform_enabled(), expected)
+
+    def test_host_allowlist_reads_exact_domains_from_env_and_local_file(self) -> None:
+        with tempfile.TemporaryDirectory(dir=str(Path.cwd())) as temp_dir:
+            hosts_file = Path(temp_dir) / "job_hosts.txt"
+            hosts_file.write_text(
+                "\n".join(
+                    [
+                        "# 审核通过的精确域名",
+                        "radar.example.invalid",
+                        "campus.example.invalid, extra.example.invalid # 行内注释",
+                        "*.wild.example.invalid",
+                        "https://url.example.invalid",
+                        "127.0.0.1",
+                        "localhost",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with clean_env(
+                {
+                    "OFFERPILOT_JOB_CHECK": "online",
+                    "OFFERPILOT_JOB_HOSTS": "env.example.invalid,*.bad.example.invalid",
+                    "OFFERPILOT_JOB_HOSTS_FILE": str(hosts_file),
+                }
+            ):
+                with self.assertLogs("career.jobs.availability", level="WARNING") as logs:
+                    hosts = availability.job_allowed_hosts()
+                    probe_hosts = link_probe._allowed_hosts()
+                self.assertEqual(
+                    hosts,
+                    frozenset(
+                        {
+                            "radar.example.invalid",
+                            "campus.example.invalid",
+                            "extra.example.invalid",
+                            "env.example.invalid",
+                        }
+                    ),
+                )
+                self.assertEqual(probe_hosts, hosts)
+                self.assertTrue(any("job_allowed_hosts_rejected" in line for line in logs.output))
+
+    def test_missing_hosts_file_degrades_to_env_allowlist(self) -> None:
+        missing = Path.cwd() / "not-exists-job-hosts-file.txt"
+        with clean_env(
+            {
+                "OFFERPILOT_JOB_HOSTS": "env.example.invalid",
+                "OFFERPILOT_JOB_HOSTS_FILE": str(missing),
+            }
+        ):
+            with self.assertLogs("career.jobs.availability", level="WARNING") as logs:
+                hosts = availability.job_allowed_hosts()
+            self.assertEqual(hosts, frozenset({"env.example.invalid"}))
+            self.assertTrue(
+                any("job_allowed_hosts_file_unavailable" in line for line in logs.output)
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

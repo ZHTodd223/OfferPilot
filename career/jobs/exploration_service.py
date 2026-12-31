@@ -69,10 +69,12 @@ PROTECTED_RECORD_ORIGINS = frozenset({"manual_import", "favorite"})
 
 logger = logging.getLogger(__name__)
 
-# 与助手岗位工具共用同一开关语义：默认 local，off 关闭，online 才允许白名单网页探测，
-# 非法值统一回落 local。搜索始终只做本地规则，不因 online 发起外网请求。
-JOB_CHECK_ENV = "OFFERPILOT_JOB_CHECK"
-JOB_CHECK_MODES = frozenset({"off", "local", "online"})
+# 与助手岗位工具共用 availability 中的统一配置读取：默认 local，off 关闭，
+# online 才允许白名单网页探测，非法值统一回落 local。搜索始终只做本地规则，不因
+# online 发起外网请求。
+JOB_CHECK_ENV = availability.JOB_CHECK_ENV
+JOB_CHECK_MODES = availability.JOB_CHECK_MODES
+job_check_mode = availability.job_check_mode
 JOB_CHECK_EXCLUDED_STATES = frozenset({"closed", "expired"})
 AVAILABILITY_STATES = frozenset({"closed", "expired", "suspect", "unknown"})
 AVAILABILITY_LINKS = frozenset({"missing", "unchecked", "reachable", "broken", "restricted", "error"})
@@ -80,15 +82,6 @@ AVAILABILITY_REASONS = frozenset({
     "source_closed", "deadline_passed", "no_url", "unverified", "probe_error",
     "page_closed", "http_404", "http_410", "restricted", "skipped",
 })
-
-
-def job_check_mode() -> str:
-    """读取岗位有效性检测开关；非法值回落 local。"""
-    raw = os.environ.get(JOB_CHECK_ENV)
-    if raw is None:
-        return "local"
-    mode = raw.strip().lower()
-    return mode if mode in JOB_CHECK_MODES else "local"
 
 
 def _availability_entry(raw: object) -> dict[str, str | None] | None:
