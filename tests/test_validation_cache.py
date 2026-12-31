@@ -22,6 +22,7 @@ from career.jobs import (
     browser_probe,
     exploration_service,
     link_probe,
+    platform_probe,
     validation_cache,
 )
 from career.jobs.models import Job, JobStatus, RecruitType
@@ -33,6 +34,7 @@ from career.jobs.validation_cache import (
     TTL_HTTP_GONE,
     TTL_NETWORK_ERROR,
     TTL_PAGE_CLOSED,
+    TTL_SOURCE_OPEN,
     TTL_UNDECIDABLE,
     ValidationCache,
     job_content_fingerprint,
@@ -1000,6 +1002,173 @@ class CrossMethodLatestEvidenceTests(unittest.TestCase):
         with patch.object(availability, "get_validation_cache", return_value=cache):
             effective = availability.effective_availability(job, today=TODAY)
         self.assertEqual(effective, OPEN)
+
+    def test_real_hotjob_supported_platform_cross_method_latest(self) -> None:
+        hotjob_url = (
+            "https://wecruit.hotjob.cn/SU6426c1e1bef57c1e26962897/"
+            "pb/posDetail.html?postId=6aa35481ded00b8cb69ba952"
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "OFFERPILOT_JOB_CHECK": "online",
+                "OFFERPILOT_JOB_PLATFORM_ENABLED": "1",
+                "OFFERPILOT_JOB_BROWSER_ENABLED": "1",
+                "OFFERPILOT_JOB_HOSTS": "wecruit.hotjob.cn",
+            },
+            clear=False,
+        ):
+            for status in (JobStatus.LISTED, JobStatus.CLOSED):
+                for older_method, older, newer_method, newer in (
+                    (
+                        DETECTION_METHOD_PLATFORM,
+                        OPEN,
+                        DETECTION_METHOD_BROWSER,
+                        PAGE_CLOSED,
+                    ),
+                    (
+                        DETECTION_METHOD_BROWSER,
+                        PAGE_CLOSED,
+                        DETECTION_METHOD_PLATFORM,
+                        OPEN,
+                    ),
+                ):
+                    with self.subTest(status=status, newer_method=newer_method):
+                        clock = FakeClock()
+                        cache = ValidationCache(capacity=20, clock=clock)
+                        job = make_job(
+                            source_job_id=(
+                                f"hotjob-{status.value}-{newer_method}"
+                            ),
+                            status=status,
+                            source_url=hotjob_url,
+                        )
+                        self.assertEqual(
+                            [
+                                item.identity
+                                for item in platform_probe.supported_jobs([job])
+                            ],
+                            [job.identity],
+                        )
+                        cache.set(
+                            make_validation_cache_key(
+                                job, detection_method=older_method
+                            ),
+                            older,
+                            60,
+                        )
+                        clock.advance(1)
+                        cache.set(
+                            make_validation_cache_key(
+                                job, detection_method=newer_method
+                            ),
+                            newer,
+                            60,
+                        )
+                        with patch.object(
+                            availability,
+                            "get_validation_cache",
+                            return_value=cache,
+                        ):
+                            effective = availability.effective_availability(
+                                job, today=TODAY
+                            )
+                            with patch.object(
+                                availability,
+                                "_run_probe_groups",
+                                return_value={
+                                    DETECTION_METHOD_PLATFORM: {
+                                        job.identity: dict(UNVERIFIED)
+                                    }
+                                },
+                            ):
+                                assessed = availability.assess_jobs(
+                                    [job], today=TODAY, online=True
+                                )[job.identity]
+                        expected = (
+                            newer
+                            if status != JobStatus.CLOSED
+                            or newer["state"] == "open"
+                            else {
+                                "state": "closed",
+                                "link": "unchecked",
+                                "reason": "source_closed",
+                            }
+                        )
+                        self.assertEqual(effective, expected)
+                        self.assertEqual(assessed, expected)
+
+    def test_new_open_expiry_does_not_restore_old_closed(self) -> None:
+        for status, expected_after, expected_assessed in (
+            (
+                JobStatus.LISTED,
+                {
+                    "state": "unknown",
+                    "link": "unchecked",
+                    "reason": "unverified",
+                },
+                {
+                    "state": "unknown",
+                    "link": "reachable",
+                    "reason": "unverified",
+                },
+            ),
+            (
+                JobStatus.CLOSED,
+                {
+                    "state": "closed",
+                    "link": "unchecked",
+                    "reason": "source_closed",
+                },
+                {
+                    "state": "closed",
+                    "link": "unchecked",
+                    "reason": "source_closed",
+                },
+            ),
+        ):
+            with self.subTest(status=status):
+                clock = FakeClock()
+                cache = ValidationCache(capacity=20, clock=clock)
+                job = make_job(
+                    source_job_id=f"expiry-{status.value}", status=status
+                )
+                static_key = make_validation_cache_key(
+                    job, detection_method=DETECTION_METHOD_STATIC_HTTP
+                )
+                platform_key = make_validation_cache_key(
+                    job, detection_method=DETECTION_METHOD_PLATFORM
+                )
+                clock.advance(100)
+                cache.set(static_key, PAGE_CLOSED, TTL_PAGE_CLOSED)
+                clock.advance(1)
+                cache.set(platform_key, OPEN, TTL_SOURCE_OPEN)
+                self.assertIsNone(cache.get(static_key))
+                with patch.object(
+                    availability, "get_validation_cache", return_value=cache
+                ):
+                    before = availability.effective_availability(
+                        job, today=TODAY
+                    )
+                    clock.advance(TTL_SOURCE_OPEN + 1)
+                    after = availability.effective_availability(
+                        job, today=TODAY
+                    )
+                    with patch.object(
+                        availability,
+                        "_run_probe_groups",
+                        return_value={
+                            DETECTION_METHOD_STATIC_HTTP: {
+                                job.identity: dict(UNVERIFIED)
+                            }
+                        },
+                    ):
+                        assessed = availability.assess_jobs(
+                            [job], today=TODAY, online=True
+                        )[job.identity]
+                self.assertEqual(before, OPEN)
+                self.assertEqual(after, expected_after)
+                self.assertEqual(assessed, expected_assessed)
 
 
 class UnifiedConfigTests(unittest.TestCase):

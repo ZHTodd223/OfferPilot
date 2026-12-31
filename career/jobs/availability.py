@@ -498,7 +498,7 @@ def _resolve_cached_or_claimed(
                 )
             if status == "ok" and strong is not None:
                 results[identity] = strong
-                if strong["state"] == "open":
+                if local_state != "closed" or strong["state"] == "open":
                     continue
                 # 本地关闭岗位即使已有 CLOSED 强缓存，也继续申请复检；
                 # 但先保留该缓存作为探测失败/预算不足时的回退状态。

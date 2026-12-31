@@ -419,8 +419,8 @@ class AssessJobsOfflineTests(unittest.TestCase):
             [job.identity for job in passed],
             ["job_radar:J3", "job_radar:J4", "job_radar:J7"],
         )
-        self.assertEqual(budget_s, PROBE_BUDGET_SECONDS)
-        self.assertEqual(budget_s, 2.0)
+        self.assertGreater(budget_s, PROBE_BUDGET_SECONDS - 0.25)
+        self.assertLessEqual(budget_s, PROBE_BUDGET_SECONDS)
         self.assertEqual([job.model_dump() for job in jobs], before)
         self.assertEqual(
             [job.identity for job in jobs],
@@ -549,7 +549,8 @@ class AssessJobsOfflineTests(unittest.TestCase):
             [job.identity for job in passed],
             [f"job_radar:r{index:02d}" for index in range(1, 7)],
         )
-        self.assertEqual(budget_s, 2.0)
+        self.assertGreater(budget_s, PROBE_BUDGET_SECONDS - 0.25)
+        self.assertLessEqual(budget_s, PROBE_BUDGET_SECONDS)
         self.assertEqual(results["job_radar:r00"]["reason"], "source_closed")
         for index in range(1, 7):
             identity = f"job_radar:r{index:02d}"
@@ -699,6 +700,31 @@ class ProbeResultMergingTests(unittest.TestCase):
         self.assertIn("RuntimeError", text)
         self.assertNotIn("secret-token", text)
         self.assertNotIn("token=abc", text)
+
+    def test_probe_budget_uses_remaining_shared_deadline_clock(self):
+        job = make_job(
+            source_job_id="clock-budget",
+            source_url="https://jobs.example.invalid/radar/clock-budget",
+        )
+        seen: list[float] = []
+
+        def probe(batch, *, budget_s):
+            seen.append(budget_s)
+            return {
+                item.identity: {
+                    "state": "unknown",
+                    "link": "reachable",
+                    "reason": "unverified",
+                }
+                for item in batch
+            }
+
+        with patch.object(
+            availability.time, "monotonic", side_effect=[100.0, 100.5]
+        ):
+            with probe_stub(probe):
+                assess_jobs([job], today=TODAY, online=True)
+        self.assertEqual(seen, [1.5])
 
     def test_missing_link_probe_module_degrades_instead_of_raising(self):
         job = make_job(

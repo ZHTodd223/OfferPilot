@@ -286,6 +286,11 @@ class ValidationCache:
         if ttl_seconds <= 0:
             return
         now = self._clock()
+        stored_at_value = now if stored_at is None else stored_at
+        self._purge_expired_locked(now)
+        if self._is_superseded_locked(key, value, stored_at_value):
+            return
+        self._purge_superseded_locked(key, stored_at_value)
         if len(self._entries) >= self._capacity:
             self._purge_expired_locked(now)
         if key in self._entries:
@@ -293,7 +298,7 @@ class ValidationCache:
         self._entries[key] = _Entry(
             dict(value),
             now + ttl_seconds,
-            stored_at=now if stored_at is None else stored_at,
+            stored_at=stored_at_value,
             version=version,
         )
         while len(self._entries) > self._capacity:
@@ -338,6 +343,57 @@ class ValidationCache:
             "closed",
             "open",
         }
+
+    @staticmethod
+    def _same_job_key(
+        left: ValidationCacheKey, right: ValidationCacheKey
+    ) -> bool:
+        return (
+            left.source,
+            left.source_job_id,
+            left.target_url,
+            left.content_fingerprint,
+            left.rule_version,
+        ) == (
+            right.source,
+            right.source_job_id,
+            right.target_url,
+            right.content_fingerprint,
+            right.rule_version,
+        )
+
+    def _is_superseded_locked(
+        self,
+        key: ValidationCacheKey,
+        value: Mapping[str, str],
+        stored_at: float,
+    ) -> bool:
+        """较早启动的请求晚返回时，不能写入已被更新强证据取代的结果。"""
+        if not self._is_strong_business_result(value):
+            return False
+        for other_key, entry in self._entries.items():
+            if not self._same_job_key(key, other_key):
+                continue
+            if not self._is_strong_business_result(entry.value):
+                continue
+            if entry.stored_at > stored_at:
+                return True
+        return False
+
+    def _purge_superseded_locked(
+        self, key: ValidationCacheKey, stored_at: float
+    ) -> None:
+        """新强业务结论淘汰同岗位跨方法的旧强证据，保留方法键与 TTL。"""
+        superseded = [
+            other_key
+            for other_key, entry in self._entries.items()
+            if other_key != key
+            and self._same_job_key(key, other_key)
+            and self._is_strong_business_result(entry.value)
+            and entry.stored_at <= stored_at
+        ]
+        for other_key in superseded:
+            del self._entries[other_key]
 
     def _finish(
         self,
