@@ -24,14 +24,14 @@
 
 1. 本地状态判断：明确早于 `today` 的截止日期（包括同时标记为 `CLOSED` 的岗位）始终判定 `EXPIRED` 并硬排除；截止日当天仍保留。`off` / `local` 模式下本地 `CLOSED` 保持原排除规则；`online` 模式下未超过截止日期、带合格原始链接的 `CLOSED` Job Radar 岗位可以进入受控复检。
 2. 数据来源判断：只有 `job_radar` 岗位进入联网；OfferDao、手动导入保持独立策略，无 URL 不当成关闭。
-3. 缓存查询：`online` 模式下只读进程内 TTL/LRU 缓存；不同检测方法使用不同缓存键。OPEN 与 CLOSED 都是强业务结论，跨方法按最近一次有效写入选择；弱结果不能清除未过期的强结论；强制刷新开启新版本 flight，旧请求晚到只唤醒自己的等待者，不写回缓存。
+3. 缓存查询：`online` 模式下全部输入岗位先读取进程内 TTL/LRU 缓存，再对需要联网的岗位应用 6 条 leader 上限；缓存命中不占联网名额。不同检测方法使用不同缓存键。OPEN 与 CLOSED 都是强业务结论，跨方法按 flight 启动时间选最新强结论；弱结果不能清除未过期的强结论；强制刷新开启新版本 flight，旧请求晚到只唤醒自己的等待者，不写回缓存。
 4. 平台优先：`OFFERPILOT_JOB_PLATFORM_ENABLED` 开启时，北森 / Hotjob 且链接与主机合格者调用平台适配器；其他岗位回落通用 HTTP。
 5. 通用 HTTP：静态受控 GET，使用同一份精确域名白名单、HTTPS 默认端口、固定公网 IP、禁止重定向 / 环境代理 / Cookie、512 KiB 上限。
 6. 浏览器深度验证：仅当用户明确点击、`OFFERPILOT_JOB_CHECK=online` 且 `OFFERPILOT_JOB_BROWSER_ENABLED` 开启时执行；不进入普通同步匹配或 Agent 自动流程。本地 `CLOSED` 的主动复检不调用浏览器，而优先走平台适配器/通用 HTTP；浏览器本身不能产生 OPEN，只有平台业务字段或明确的平台页面证据才能恢复。
 7. 保存验证结果：成功结论按 TTL 写入缓存；弱结果不覆盖仍有效的 OPEN/CLOSED；leader 调度异常在 finally 释放 flight，不把调度错误当作站点结论缓存；`skipped` 不缓存。
 8. 返回统一结果：仅本批合法身份生效；异常只记录类别，不泄露 URL / 页面正文 / 堆栈。
 
-普通批量最多 6 个岗位；平台与静态探测并发执行并共享同一个 2 秒截止时间（后续组只拿剩余预算，不会串联多个 2 秒）。显式浏览器使用独立 8 秒预算。复检只处理当前请求中最多 6 个已登记岗位的记录，不会扫描数据库全部关闭岗位。
+普通批量最多 6 个实际联网探测 leader；全部输入岗位都可能命中缓存。平台与静态探测并发执行并共享同一个 2 秒绝对截止时间，follower 也使用同一 deadline 的剩余时间，不会为每个 follower 重新分配完整超时。显式浏览器使用独立 8 秒预算。不会扫描数据库全部关闭岗位。
 
 Job Radar 搜索查询保留 `include_closed=False`，不把全库关闭岗位带回列表；`CLOSED` 的恢复入口针对已经出现在收藏/可信登记/会话中的可信岗位，不会因此扩大数据库查询范围。
 
@@ -45,13 +45,13 @@ Job Radar 搜索查询保留 `include_closed=False`，不把全库关闭岗位�
 | `suspect` | `broken` / `http_404` 或 `http_410` | 仅链接异常，保留匹配资格，不推断企业停招 |
 | `unknown` | `no_url`、`unverified`、`restricted`、`probe_error`、`skipped` | 未核实或本次未执行，保留匹配资格 |
 
-HTTP 200 不等于在招；北森 `Data.Status=1` 仅在响应 `Id` / `JobAdId` 明确匹配目标岗位时返回 `open/source_open`，缺少或冲突的身份不会产生开放结论。Hotjob `state=200` 还必须满足目标 `postId` 匹配且 `data.canDelivery is True`（严格布尔）；`false`、缺失、`null`、字符串或数字均返回 `unknown/unverified`，也不会反推断为关闭。北森旧版 HTML 开放页与缺少目标 `postId` 的 Hotjob 响应仍保持 `unknown/unverified`。
+HTTP 200 不等于在招；北森 `Data.Status=1` 仅在响应 `Id` / `JobAdId` 明确匹配目标岗位时返回 `open/source_open`，`Data.Status=2` 也必须在目标 ID 匹配时才能确认关闭，缺少或冲突的身份不会产生开放/关闭结论。Hotjob `state=200` 还必须满足目标 `postId` 匹配且 `data.canDelivery is True`（严格布尔）；`false`、缺失、`null`、字符串或数字均返回 `unknown/unverified`，也不会反推断为关闭。北森旧版 HTML 开放页与缺少目标 `postId` 的 Hotjob 响应仍保持 `unknown/unverified`。
 
 ## 4. 缓存
 
 - 进程内 LRU（容量 2000）+ TTL；键包含来源、来源岗位 ID、目标 URL、岗位内容指纹、检测方法和规则版本（当前 `job-validation-v3`）。
 - 同一岗位内容或链接变化、规则版本变化都会重新验证；不同来源和 OfferDao 子岗位互不串用。
-- 同检测方法共享单飞并发去重；强制刷新开启新的 flight 版本，旧 flight 的 follower 仍会结束等待，但旧结果晚到不会回写缓存。跨检测方法按最近一次有效写入选择结果，OPEN/CLOSED 均是强业务结论，新明确相反结论可以替换旧结论。
+- 同检测方法共享单飞并发去重；强制刷新开启新的 flight 版本，旧 flight 的 follower 仍会结束等待，但旧结果晚到不会回写缓存。跨检测方法按 flight 启动时间选择结果，OPEN/CLOSED 均是强业务结论，新明确相反结论可以替换旧结论；较早启动但较晚返回的请求不会获得更新优先级。
 - 新弱结果不会清除仍在有效期内的 OPEN/CLOSED；旧强证据过期后，新 UNKNOWN 按 UNKNOWN 保存。leader 调度异常会 finally 释放 flight；调度错误不缓存，缓存写入失败只记录类别并返回本次探测结果。
 - `off` / `local` 或 `online=False` 不读缓存，本地明确关闭 / 过期不会被旧缓存覆盖；`online` 下详情、收藏、交接和材料入口会读取本地规则与有效在线缓存，但不会因此发网络请求。
 - 匹配评分可保留历史 `as_of` 语义；岗位是否过期使用服务端可信当前日期，客户端历史日期不能绕过过期排除。匹配批次保存轻量可用性签名，可用状态变化后 `get_match_batch` 返回失效。
@@ -59,8 +59,8 @@ HTTP 200 不等于在招；北森 `Data.Status=1` 仅在响应 `Id` / `JobAdId` 
 
 ## 5. 平台适配器
 
-- 北森新门户：`GET https://{host}/api/JobAd/GetJobAdInfo?jobAdId=...`；`Code=200` 且 `Data.Status=2` → 关闭；`Status=1` 且目标 ID 匹配 → 来源开放；身份冲突 / 畸形响应 → `probe_error`；旧版 HTML 仅明确停用文案才判关闭。
-- Hotjob 新版：`GET https://{host}/wecruit/positionInfo/listPositionDetail/{tenant}`；`state=1017` 且明确关闭文案（或仅状态码）→ 关闭；`state=200`、`data.postId` 匹配目标且 `canDelivery is True` → 来源开放；其他 `canDelivery` 值保持未核实；`state=500` 是站点整体关闭，不判单个岗位停招。
+- 北森新门户：`GET https://{host}/api/JobAd/GetJobAdInfo?jobAdId=...`；`Code=200` 且 `Data.Status=2` 且目标 `Id`/`JobAdId` 匹配 → 关闭；`Status=1` 且目标 ID 匹配 → 来源开放；缺少目标 ID → 未核实；身份冲突 / 畸形响应 → `probe_error`；旧版 HTML 仅明确停用文案才判关闭。
+- Hotjob 新版：`GET https://{host}/wecruit/positionInfo/listPositionDetail/{tenant}`；`state=1017` 是平台岗位关闭/不可用业务码（msg 缺失也不影响该业务结论）→ 关闭；`state=200`、`data.postId` 匹配目标且 `canDelivery is True` → 来源开放；其他 `canDelivery` 值保持未核实；`state=500` 是站点整体关闭，不判单个岗位停招。
 - `/socialxq`、`/campusxq`、`/internxq`、CmsPortal6 `/zwxq`、Hotjob 老版 `/wt/...` 等无法可靠判断的形态明确 `skipped`，不回退猜测。
 - 飞书适配器未实现；飞书岗位保持通用 HTTP 或 `unverified`。
 
@@ -68,7 +68,7 @@ HTTP 200 不等于在招；北森 `Data.Status=1` 仅在响应 `Id` / `JobAdId` 
 
 - 安装可选依赖：`uv sync --extra browser --locked`；随后安装 Chromium（`uv run playwright install chromium`）或复用本机 Edge / Chromium。不安装时主应用、默认依赖安装与本地 / 静态 / 平台检测均不受影响。
 - 前端入口：岗位探索 → 岗位详情底部“浏览器深度验证 / 实时复检”（仅 Job Radar 且带原始链接；明确过期和 Mock 禁用）。`CLOSED` 未过期岗位允许主动复检，实际优先调用已启用的平台适配器/通用 HTTP，因为浏览器探测器不能产生 OPEN。
-- 非关闭岗位的浏览器验证要求 `online`、`OFFERPILOT_JOB_BROWSER_ENABLED` 和明确的 `OFFERPILOT_JOB_BROWSER_UNPINNED_NETWORK_ACK`；未开启、未安装依赖或未确认网络出口风险时保留原状态并给出明确原因。
+- 非关闭岗位的浏览器验证要求 `online`、`OFFERPILOT_JOB_BROWSER_ENABLED` 和明确的 `OFFERPILOT_JOB_BROWSER_UNPINNED_NETWORK_ACK`；未开启、未安装依赖、未确认网络出口风险、本次 skipped/probe_error 或未获得明确新证据时，`updated=false` 并说明沿用历史状态，不会伪装成验证完成。
 - 接口：`POST /api/jobs/availability/browser`，请求体仅 `{job_identity, snapshot_hash}`；服务端从可信岗位登记表取岗位并校验快照，不接受客户端 URL。
 - 返回 `{item, updated, message}`；`updated=false` 表示未执行、缺少依赖或探测失败，前端保留原有状态并提示原因；`updated=true` 才更新当前列表项。
 - 验证期间按钮显示加载态；匹配与验证互斥，验证完成后会使在途旧匹配请求和已存在的当前匹配批次失效；用户切换岗位时旧响应按 identity + snapshot_hash 回写，不串联当前岗位。

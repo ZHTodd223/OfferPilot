@@ -43,6 +43,7 @@ PROBE_ERROR = {"state": "unknown", "link": "error", "reason": "probe_error"}
 CONFIG_KEYS = (
     "OFFERPILOT_JOB_CHECK",
     "OFFERPILOT_JOB_BROWSER_ENABLED",
+    "OFFERPILOT_JOB_BROWSER_UNPINNED_NETWORK_ACK",
     "OFFERPILOT_JOB_PLATFORM_ENABLED",
     "OFFERPILOT_JOB_HOSTS",
     "OFFERPILOT_JOB_HOSTS_FILE",
@@ -159,6 +160,7 @@ class UnifiedSchedulerTests(unittest.TestCase):
         with clean_env({
             "OFFERPILOT_JOB_CHECK": "online",
             "OFFERPILOT_JOB_BROWSER_ENABLED": "1",
+            "OFFERPILOT_JOB_HOSTS": HOST,
         }):
             with patch.object(browser_probe, "probe_browser_jobs", side_effect=AssertionError("默认流程不得启动浏览器")):
                 with patch.object(link_probe, "probe_jobs", return_value={job.identity: dict(UNVERIFIED)}):
@@ -285,6 +287,9 @@ class BrowserVerificationServiceTests(unittest.TestCase):
 
         def fake_assess(jobs, **kwargs):
             calls.append({"jobs": [job.identity for job in jobs], **kwargs})
+            execution = kwargs.get("execution_results")
+            if execution is not None:
+                execution[self.job.identity] = dict(CLOSED)
             return {self.job.identity: dict(CLOSED)}
 
         with clean_env({"OFFERPILOT_JOB_CHECK": "online", "OFFERPILOT_JOB_BROWSER_ENABLED": "1"}):
@@ -314,6 +319,77 @@ class BrowserVerificationServiceTests(unittest.TestCase):
         self.assertFalse(failed.updated)
         self.assertIn("保留", failed.message)
 
+    def test_skipped_browser_execution_keeps_cached_closed_without_success(self) -> None:
+        job = make_job("browser-skipped-history")
+        item = self.registry.record_jobs(
+            [job], origin="search", source_label="Job Radar", snapshot_kind="historical_snapshot"
+        )[0]
+        ref = JobReference(job_identity=job.identity, snapshot_hash=item.snapshot_hash)
+        cache = availability.get_validation_cache()
+        cache.set(
+            make_validation_cache_key(
+                job, detection_method=DETECTION_METHOD_STATIC_HTTP
+            ),
+            CLOSED,
+            60,
+        )
+        with clean_env({
+            "OFFERPILOT_JOB_CHECK": "online",
+            "OFFERPILOT_JOB_BROWSER_ENABLED": "1",
+        }):
+            with patch.object(
+                browser_probe,
+                "_load_playwright",
+                return_value=lambda: (_ for _ in ()).throw(
+                    AssertionError("browser must not launch without ack")
+                ),
+            ):
+                response = self.service.verify_job_browser(ref)
+        self.assertFalse(response.updated)
+        self.assertEqual(response.item.availability_state, "closed")
+        self.assertIn("沿用", response.message)
+        self.assertEqual(
+            cache.get(
+                make_validation_cache_key(
+                    job, detection_method=DETECTION_METHOD_STATIC_HTTP
+                )
+            ),
+            CLOSED,
+        )
+
+    def test_local_closed_recheck_skip_keeps_historical_open_without_success(self) -> None:
+        closed_job = make_job("local-closed-historical-open", status=JobStatus.CLOSED)
+        item = self.registry.record_jobs(
+            [closed_job], origin="search", source_label="Job Radar", snapshot_kind="historical_snapshot"
+        )[0]
+        ref = JobReference(job_identity=closed_job.identity, snapshot_hash=item.snapshot_hash)
+        cache = availability.get_validation_cache()
+        cache.set(
+            make_validation_cache_key(
+                closed_job, detection_method=DETECTION_METHOD_STATIC_HTTP
+            ),
+            OPEN,
+            60,
+        )
+        with clean_env({
+            "OFFERPILOT_JOB_CHECK": "online",
+            "OFFERPILOT_JOB_PLATFORM_ENABLED": "1",
+            "OFFERPILOT_JOB_HOSTS": HOST,
+        }):
+            with patch.object(
+                availability,
+                "_run_probe_groups",
+                return_value={
+                    DETECTION_METHOD_STATIC_HTTP: {
+                        closed_job.identity: dict(SKIPPED)
+                    }
+                },
+            ):
+                response = self.service.verify_job_browser(ref)
+        self.assertFalse(response.updated)
+        self.assertEqual(response.item.availability_state, "open")
+        self.assertIn("沿用", response.message)
+
     def test_local_closed_job_uses_platform_recheck_and_can_restore(self) -> None:
         closed_job = make_job("already-closed", status=JobStatus.CLOSED)
         item = self.registry.record_jobs(
@@ -332,8 +408,14 @@ class BrowserVerificationServiceTests(unittest.TestCase):
             "OFFERPILOT_JOB_BROWSER_ENABLED": "1",
             "OFFERPILOT_JOB_PLATFORM_ENABLED": "1",
         }):
+            def fake_open(jobs, **kwargs):
+                execution = kwargs.get("execution_results")
+                if execution is not None:
+                    execution[closed_job.identity] = dict(OPEN)
+                return {closed_job.identity: dict(OPEN)}
+
             with patch.object(
-                availability, "assess_jobs", return_value={closed_job.identity: OPEN}
+                availability, "assess_jobs", side_effect=fake_open
             ) as assess:
                 restored = self.service.verify_job_browser(ref)
         self.assertTrue(restored.updated)

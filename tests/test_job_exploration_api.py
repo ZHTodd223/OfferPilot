@@ -358,11 +358,18 @@ class JobExplorationApiTests(unittest.TestCase):
         )[0]
         payload = {"job_identity": job.identity, "snapshot_hash": item.snapshot_hash}
         closed = {"state": "closed", "link": "reachable", "reason": "page_closed"}
+
+        def fake_assess(jobs, **kwargs):
+            execution = kwargs.get("execution_results")
+            if execution is not None:
+                execution[job.identity] = dict(closed)
+            return {job.identity: dict(closed)}
+
         with patch.dict(os.environ, {
             "OFFERPILOT_JOB_CHECK": "online",
             "OFFERPILOT_JOB_BROWSER_ENABLED": "1",
         }, clear=False):
-            with patch.object(availability, "assess_jobs", return_value={job.identity: closed}):
+            with patch.object(availability, "assess_jobs", side_effect=fake_assess):
                 ok = self.client.post("/api/jobs/availability/browser", json=payload)
                 extra_url = self.client.post(
                     "/api/jobs/availability/browser",

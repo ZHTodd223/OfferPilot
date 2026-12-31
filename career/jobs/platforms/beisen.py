@@ -192,7 +192,11 @@ def _interpret_api(request: pp.PlatformRequest, text: str) -> dict[str, str]:
         for value in (data.get("Id"), data.get("JobAdId"))
         if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip()
     }
-    if target_ids and job_ad_id.lower() not in target_ids:
+    if not target_ids:
+        # 缺少目标 Id/JobAdId 时无法把 Data.Status 绑定到当前请求岗位，
+        # 即使 Status=2 也不能直接判关闭。
+        return lp._unverified()
+    if job_ad_id.lower() not in target_ids:
         return lp._probe_error()
 
     status = data.get("Status")
@@ -209,8 +213,6 @@ def _interpret_api(request: pp.PlatformRequest, text: str) -> dict[str, str]:
         return lp._result("closed", "reachable", "page_closed")
     if status_value == 1:
         # 只有响应明确返回且匹配目标岗位 ID 时，才允许显示“来源显示在招”。
-        if not target_ids or job_ad_id.lower() not in target_ids:
-            return lp._unverified()
         return lp._result("open", "reachable", "source_open")
     return lp._probe_error()
 

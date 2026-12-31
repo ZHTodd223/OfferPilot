@@ -28,6 +28,7 @@ from career.jobs.models import Job, JobStatus, RecruitType
 from career.jobs.validation_cache import (
     CACHE_RULE_VERSION,
     DETECTION_METHOD_BROWSER,
+    DETECTION_METHOD_PLATFORM,
     DETECTION_METHOD_STATIC_HTTP,
     TTL_HTTP_GONE,
     TTL_NETWORK_ERROR,
@@ -541,7 +542,7 @@ class AvailabilityCacheIntegrationTests(unittest.TestCase):
                 )
         self.assertEqual(weak[job.identity], UNVERIFIED)
         self.assertEqual(strong[job.identity], PAGE_CLOSED)
-        self.assertEqual(weak_again[job.identity], UNVERIFIED)
+        self.assertEqual(weak_again[job.identity], PAGE_CLOSED)
         self.assertEqual(calls, 2)
 
     def test_skipped_result_is_not_cached(self) -> None:
@@ -694,6 +695,311 @@ class AvailabilityCacheIntegrationTests(unittest.TestCase):
         self.assertEqual(first[job.identity], PROBE_ERROR)
         self.assertEqual(second[job.identity], OPEN)
         self.assertEqual(groups.call_count, 2)
+
+
+class CacheBatchBudgetTests(unittest.TestCase):
+    """缓存读取先于联网名额限制，且缓存命中不占探测名额。"""
+
+    def setUp(self) -> None:
+        availability.clear_validation_cache()
+        self.env = clean_env(
+            {"OFFERPILOT_JOB_CHECK": "online", "OFFERPILOT_JOB_HOSTS": HOST}
+        )
+        self.env.__enter__()
+
+    def tearDown(self) -> None:
+        self.env.__exit__(None, None, None)
+        availability.clear_validation_cache()
+
+    def test_seventh_cached_closed_and_open_jobs_are_used(self) -> None:
+        for cached in (PAGE_CLOSED, OPEN):
+            with self.subTest(cached=cached):
+                availability.clear_validation_cache()
+                jobs = [
+                    make_job(source_job_id=f"seventh-{cached['state']}-{i}")
+                    for i in range(7)
+                ]
+                availability.get_validation_cache().set(
+                    make_validation_cache_key(
+                        jobs[6], detection_method=DETECTION_METHOD_STATIC_HTTP
+                    ),
+                    cached,
+                    60,
+                )
+                probed: list[list[str]] = []
+
+                def probe(batch, *, budget_s):
+                    probed.append([item.identity for item in batch])
+                    return {
+                        item.identity: dict(UNVERIFIED) for item in batch
+                    }
+
+                with patch.object(link_probe, "probe_jobs", side_effect=probe):
+                    result = availability.assess_jobs(
+                        jobs, today=TODAY, online=True
+                    )
+                self.assertEqual(result[jobs[6].identity], cached)
+                self.assertEqual(len(probed), 1)
+                self.assertEqual(len(probed[0]), 6)
+                self.assertNotIn(jobs[6].identity, probed[0])
+
+    def test_six_cached_hits_leave_budget_for_later_jobs(self) -> None:
+        jobs = [make_job(source_job_id=f"budget-{i}") for i in range(8)]
+        cache = availability.get_validation_cache()
+        for job in jobs[:6]:
+            cache.set(
+                make_validation_cache_key(
+                    job, detection_method=DETECTION_METHOD_STATIC_HTTP
+                ),
+                PAGE_CLOSED,
+                60,
+            )
+        probed: list[list[str]] = []
+
+        def probe(batch, *, budget_s):
+            probed.append([item.identity for item in batch])
+            return {item.identity: dict(OPEN) for item in batch}
+
+        with patch.object(link_probe, "probe_jobs", side_effect=probe):
+            result = availability.assess_jobs(jobs, today=TODAY, online=True)
+        self.assertEqual(len(probed), 1)
+        self.assertEqual(
+            probed[0], [jobs[6].identity, jobs[7].identity]
+        )
+        self.assertEqual(result[jobs[6].identity], OPEN)
+        self.assertEqual(result[jobs[7].identity], OPEN)
+
+    def test_100_candidates_use_caches_beyond_first_six(self) -> None:
+        jobs = [make_job(source_job_id=f"hundred-{i}") for i in range(100)]
+        cache = availability.get_validation_cache()
+        cached_closed = [jobs[i] for i in (6, 17, 50, 99)]
+        cached_open = [jobs[i] for i in (20, 60, 98)]
+        for job in cached_closed:
+            cache.set(
+                make_validation_cache_key(
+                    job, detection_method=DETECTION_METHOD_STATIC_HTTP
+                ),
+                PAGE_CLOSED,
+                60,
+            )
+        for job in cached_open:
+            cache.set(
+                make_validation_cache_key(
+                    job, detection_method=DETECTION_METHOD_STATIC_HTTP
+                ),
+                OPEN,
+                60,
+            )
+        probed: list[str] = []
+
+        def probe(batch, *, budget_s):
+            probed.extend(item.identity for item in batch)
+            return {item.identity: dict(UNVERIFIED) for item in batch}
+
+        with patch.object(link_probe, "probe_jobs", side_effect=probe):
+            result = availability.assess_jobs(jobs, today=TODAY, online=True)
+        self.assertEqual(len(probed), 6)
+        for job in cached_closed:
+            self.assertEqual(result[job.identity], PAGE_CLOSED)
+        for job in cached_open:
+            self.assertEqual(result[job.identity], OPEN)
+
+    def test_order_permutation_keeps_explicit_cache_conclusions(self) -> None:
+        first = make_job(source_job_id="order-a")
+        second = make_job(source_job_id="order-b")
+        cache = availability.get_validation_cache()
+        cache.set(
+            make_validation_cache_key(
+                first, detection_method=DETECTION_METHOD_STATIC_HTTP
+            ),
+            PAGE_CLOSED,
+            60,
+        )
+        cache.set(
+            make_validation_cache_key(
+                second, detection_method=DETECTION_METHOD_STATIC_HTTP
+            ),
+            OPEN,
+            60,
+        )
+        with patch.object(
+            link_probe, "probe_jobs", side_effect=AssertionError("cache hit must not probe")
+        ):
+            forward = availability.assess_jobs(
+                [first, second], today=TODAY, online=True
+            )
+            reverse = availability.assess_jobs(
+                [second, first], today=TODAY, online=True
+            )
+        self.assertEqual(forward[first.identity], PAGE_CLOSED)
+        self.assertEqual(forward[second.identity], OPEN)
+        self.assertEqual(reverse[first.identity], PAGE_CLOSED)
+        self.assertEqual(reverse[second.identity], OPEN)
+
+    def test_followers_share_one_absolute_deadline_with_leader(self) -> None:
+        jobs = [make_job(source_job_id=f"deadline-{i}") for i in range(3)]
+        cache = availability.get_validation_cache()
+        leaders = []
+        for job in jobs[:2]:
+            _, leader = cache.acquire(
+                make_validation_cache_key(
+                    job, detection_method=DETECTION_METHOD_STATIC_HTTP
+                )
+            )
+            assert leader is not None
+            leaders.append(leader)
+
+        def slow_group(exec_jobs, *, deadline):
+            time.sleep(0.05)
+            return {
+                DETECTION_METHOD_STATIC_HTTP: {
+                    jobs[2].identity: dict(UNVERIFIED)
+                }
+            }
+
+        started = time.monotonic()
+        with patch.object(availability, "PROBE_BUDGET_SECONDS", 0.2):
+            with patch.object(
+                availability, "_run_probe_groups", side_effect=slow_group
+            ):
+                result = availability.assess_jobs(
+                    jobs, today=TODAY, online=True
+                )
+        elapsed = time.monotonic() - started
+        for leader in leaders:
+            leader.abort()
+        self.assertLess(elapsed, 0.7)
+        self.assertEqual(result[jobs[2].identity], UNVERIFIED)
+
+
+class CrossMethodLatestEvidenceTests(unittest.TestCase):
+    """本地 CLOSED/LISTED 都按时间选择最新 OPEN/CLOSED 强证据。"""
+
+    def setUp(self) -> None:
+        availability.clear_validation_cache()
+        self.env = clean_env(
+            {"OFFERPILOT_JOB_CHECK": "online", "OFFERPILOT_JOB_HOSTS": HOST}
+        )
+        self.env.__enter__()
+
+    def tearDown(self) -> None:
+        self.env.__exit__(None, None, None)
+        availability.clear_validation_cache()
+
+    def _both(self, status: JobStatus, older_method: str, older: dict, newer_method: str, newer: dict):
+        clock = FakeClock()
+        cache = ValidationCache(capacity=20, clock=clock)
+        job = make_job(
+            source_job_id=f"cross-{status.value}-{older_method}-{newer_method}",
+            status=status,
+        )
+        cache.set(
+            make_validation_cache_key(job, detection_method=older_method),
+            older,
+            60,
+        )
+        clock.advance(1)
+        cache.set(
+            make_validation_cache_key(job, detection_method=newer_method),
+            newer,
+            60,
+        )
+        with patch.object(availability, "get_validation_cache", return_value=cache):
+            effective = availability.effective_availability(job, today=TODAY)
+            with patch.object(
+                availability,
+                "_run_probe_groups",
+                return_value={
+                    DETECTION_METHOD_STATIC_HTTP: {
+                        job.identity: dict(UNVERIFIED)
+                    }
+                },
+            ):
+                assessed = availability.assess_jobs(
+                    [job], today=TODAY, online=True
+                )
+        return effective, assessed[job.identity]
+
+    def test_latest_strong_evidence_wins_both_directions(self) -> None:
+        cases = (
+            (
+                DETECTION_METHOD_PLATFORM,
+                OPEN,
+                DETECTION_METHOD_BROWSER,
+                PAGE_CLOSED,
+                PAGE_CLOSED,
+            ),
+            (
+                DETECTION_METHOD_BROWSER,
+                PAGE_CLOSED,
+                DETECTION_METHOD_PLATFORM,
+                OPEN,
+                OPEN,
+            ),
+            (
+                DETECTION_METHOD_STATIC_HTTP,
+                PAGE_CLOSED,
+                DETECTION_METHOD_PLATFORM,
+                OPEN,
+                OPEN,
+            ),
+            (
+                DETECTION_METHOD_PLATFORM,
+                OPEN,
+                DETECTION_METHOD_STATIC_HTTP,
+                PAGE_CLOSED,
+                PAGE_CLOSED,
+            ),
+        )
+        for status in (JobStatus.CLOSED, JobStatus.LISTED):
+            for older_method, older, newer_method, newer, expected in cases:
+                with self.subTest(
+                    status=status,
+                    older_method=older_method,
+                    newer_method=newer_method,
+                ):
+                    effective, assessed = self._both(
+                        status,
+                        older_method,
+                        older,
+                        newer_method,
+                        newer,
+                    )
+                    expected_for_status = (
+                        expected
+                        if status != JobStatus.CLOSED
+                        or expected["state"] == "open"
+                        else {
+                            "state": "closed",
+                            "link": "unchecked",
+                            "reason": "source_closed",
+                        }
+                    )
+                    self.assertEqual(effective, expected_for_status)
+                    self.assertEqual(assessed, expected_for_status)
+
+    def test_older_flight_finishing_late_cannot_outrank_newer_method(self) -> None:
+        clock = FakeClock()
+        cache = ValidationCache(capacity=20, clock=clock)
+        job = make_job(source_job_id="late-cross-method")
+        platform_key = make_validation_cache_key(
+            job, detection_method=DETECTION_METHOD_PLATFORM
+        )
+        browser_key = make_validation_cache_key(
+            job, detection_method=DETECTION_METHOD_BROWSER
+        )
+        _, older = cache.acquire(platform_key)
+        assert older is not None
+        clock.advance(1)
+        _, newer = cache.acquire(
+            browser_key, ignore_cached=True, supersede=True
+        )
+        assert newer is not None
+        newer.finish(OPEN, 60)
+        older.finish(PAGE_CLOSED, 60)
+        with patch.object(availability, "get_validation_cache", return_value=cache):
+            effective = availability.effective_availability(job, today=TODAY)
+        self.assertEqual(effective, OPEN)
 
 
 class UnifiedConfigTests(unittest.TestCase):

@@ -120,6 +120,8 @@ def interpret_ok(
     msg_text = msg if isinstance(msg, str) else ""
 
     if state_value == "1017":
+        # 真实调研中 1017 是平台岗位关闭/不可用的业务码，不存在的 postId 也返回
+        # 同一业务码；msg 缺失不影响目标岗位不可用的业务结论。
         normalized = lp._norm_phrase(msg_text)
         if not msg_text.strip() or any(
             lp._norm_phrase(marker) in normalized for marker in _CLOSED_MSG_MARKERS

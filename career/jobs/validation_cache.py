@@ -144,6 +144,7 @@ class _Flight:
     result: dict[str, str] | None = None
     event: threading.Event = field(default_factory=threading.Event)
     version: int = 0
+    started_at: float = 0.0
 
 
 class FlightToken:
@@ -249,6 +250,8 @@ class ValidationCache:
         key: ValidationCacheKey,
         value: Mapping[str, str],
         ttl_seconds: float,
+        *,
+        stored_at: float | None = None,
     ) -> None:
         if not self.enabled:
             return
@@ -268,6 +271,7 @@ class ValidationCache:
                 stored,
                 float(ttl_seconds),
                 version=self._next_version_locked(),
+                stored_at=stored_at,
             )
 
     def _set_locked(
@@ -277,6 +281,7 @@ class ValidationCache:
         ttl_seconds: float,
         *,
         version: int,
+        stored_at: float | None = None,
     ) -> None:
         if ttl_seconds <= 0:
             return
@@ -288,7 +293,7 @@ class ValidationCache:
         self._entries[key] = _Entry(
             dict(value),
             now + ttl_seconds,
-            stored_at=now,
+            stored_at=now if stored_at is None else stored_at,
             version=version,
         )
         while len(self._entries) > self._capacity:
@@ -320,7 +325,10 @@ class ValidationCache:
                 cached = self._get_locked(key)
                 if cached is not None:
                     return cached, None
-            flight = _Flight(version=self._next_version_locked())
+            flight = _Flight(
+                version=self._next_version_locked(),
+                started_at=self._clock(),
+            )
             self._inflight[key] = flight
             return None, FlightToken(self, key, flight, leader=True)
 
@@ -362,7 +370,12 @@ class ValidationCache:
             self._inflight.pop(key, None)
             try:
                 if result is not None and store:
-                    self.set(key, result, ttl_seconds)
+                    self.set(
+                        key,
+                        result,
+                        ttl_seconds,
+                        stored_at=flight.started_at,
+                    )
             except Exception as error:  # noqa: BLE001 - 缓存写入失败不能影响验证结果
                 logger.warning(
                     "validation_cache_store_failed category=%s", type(error).__name__

@@ -22,6 +22,7 @@ from career.agent_tools.job_tools import (
 )
 from career.agent_tools.models import ToolReason, ToolStatus
 from career.agent_tools.session_state import ToolSessionState, ToolSessionStore
+from career.jobs import availability, link_probe
 from career.jobs.exploration_models import job_snapshot_hash
 from career.jobs.models import (
     Job,
@@ -31,6 +32,10 @@ from career.jobs.models import (
     RecruitType,
 )
 from career.jobs.service import JobService
+from career.jobs.validation_cache import (
+    DETECTION_METHOD_STATIC_HTTP,
+    make_validation_cache_key,
+)
 from career.matching.explanation_models import (
     ExplanationStatus,
     JobMatchExplanation,
@@ -400,6 +405,54 @@ class MatchJobsDayCheckTests(ToolTestBase):
         self.assertEqual(result["data"]["matches"][0]["identity"], job.identity)
         self.assertEqual(
             result["data"]["matches"][0]["availability"]["state"], "open"
+        )
+
+    def test_cached_closed_seventh_job_is_excluded_by_agent_match(self):
+        jobs = [
+            make_job(
+                source_job_id=f"agent-cache-{index}",
+                source_url=f"https://radar.example.invalid/open/agent-cache-{index}",
+            )
+            for index in range(7)
+        ]
+        identities = self.remember(jobs)
+        availability.clear_validation_cache()
+        self.addCleanup(availability.clear_validation_cache)
+        availability.get_validation_cache().set(
+            make_validation_cache_key(
+                jobs[6], detection_method=DETECTION_METHOD_STATIC_HTTP
+            ),
+            {"state": "closed", "link": "reachable", "reason": "page_closed"},
+            60,
+        )
+
+        def probe(batch, *, budget_s):
+            return {
+                item.identity: entry(
+                    "unknown", reason="unverified", link="reachable"
+                )
+                for item in batch
+            }
+
+        with patch.dict(
+            os.environ,
+            {
+                JOB_CHECK_ENV: "online",
+                "OFFERPILOT_JOB_HOSTS": "radar.example.invalid",
+            },
+            clear=False,
+        ):
+            with patch.object(link_probe, "probe_jobs", side_effect=probe):
+                result = self.invoke(
+                    self.tool, {"job_identities": identities}
+                )
+        self.assertEqual(result["status"], ToolStatus.OK.value)
+        self.assertEqual(result["data"]["skipped_count"], 1)
+        self.assertEqual(
+            result["data"]["skipped_jobs"][0]["identity"], jobs[6].identity
+        )
+        self.assertEqual(
+            self.matching.calls[-1]["identities"], identities[:6]
         )
 
     def test_partial_skip_preserves_order_and_counts(self):

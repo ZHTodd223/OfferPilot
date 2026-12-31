@@ -33,6 +33,7 @@ from career.jobs.models import (
 from career.jobs.service import JobService
 from career.jobs.validation_cache import (
     DETECTION_METHOD_PLATFORM,
+    DETECTION_METHOD_STATIC_HTTP,
     make_validation_cache_key,
 )
 from career.matching.service import MatchingService
@@ -705,6 +706,36 @@ class JobExplorationAvailabilityTests(unittest.TestCase):
         self.assertNotIn(
             "source_closed",
             [criterion.reason for criterion in batch.matches[0].criteria],
+        )
+
+    def test_web_match_uses_cached_closed_beyond_probe_budget(self):
+        jobs = [
+            make_job(
+                source_job_id=f"web-cache-{index}",
+                source_url=f"https://{HOST}/open/web-cache-{index}",
+            )
+            for index in range(7)
+        ]
+        service = self.build_service(jobs)
+        availability.get_validation_cache().set(
+            make_validation_cache_key(
+                jobs[6], detection_method=DETECTION_METHOD_STATIC_HTTP
+            ),
+            {"state": "closed", "link": "reachable", "reason": "page_closed"},
+            60,
+        )
+        with self.env(OFFERPILOT_JOB_CHECK="online", OFFERPILOT_JOB_HOSTS=HOST):
+            search = self.search(service)
+            requests_log: list[str] = []
+            transport = mock_transport(requests_log)
+            with patch.object(
+                link_probe, "_build_transport", return_value=transport
+            ):
+                batch = self.match(service, search.jobs)
+        self.assertEqual(len(batch.matches), 6)
+        self.assertEqual(
+            {item.job_identity for item in batch.excluded},
+            {jobs[6].identity},
         )
 
 

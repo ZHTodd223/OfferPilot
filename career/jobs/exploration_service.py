@@ -187,6 +187,40 @@ def _browser_verification_message(entry: dict[str, str]) -> str:
     return "浏览器深度验证完成：页面可访问，但未发现明确停招信息，招聘状态仍需核实。"
 
 
+def _browser_not_updated_message(raw_entry: dict[str, str] | None) -> str:
+    """本次未执行/未获得新证据时，说明沿用了历史状态而不是伪装完成。"""
+    if raw_entry is None:
+        if not _browser_probe_available():
+            return "未安装 Playwright 可选依赖，本次未执行浏览器深度验证；已保留原有状态。"
+        if not _browser_unpinned_network_acknowledged():
+            return (
+                "浏览器实际网络出口未能固定到已校验的公网地址，默认拒绝执行；"
+                "已保留原有状态与可用缓存。请优先启用平台适配器，或由用户明确确认残余网络风险后再启用浏览器能力。"
+            )
+        return "本次未获得新的浏览器验证执行结果，已保留原有状态与可用缓存；可稍后重试。"
+    state = raw_entry["state"]
+    reason = raw_entry["reason"]
+    if state == "unknown":
+        if reason == "probe_error":
+            return "浏览器深度验证失败或结果异常，已保留原有状态与可用缓存；可稍后重试。"
+        if reason == "skipped":
+            if not _browser_probe_available():
+                return "未安装 Playwright 可选依赖，本次未执行浏览器深度验证；已保留原有状态。"
+            if not _browser_unpinned_network_acknowledged():
+                return (
+                    "浏览器实际网络出口未能固定到已校验的公网地址，默认拒绝执行；"
+                    "已沿用现有状态与可用缓存。请优先启用平台适配器，或由用户明确确认残余网络风险后再启用浏览器能力。"
+                )
+            return (
+                "本次浏览器验证未执行：未找到可用浏览器、岗位链接不在精确域名白名单内"
+                "或未满足网络限制；已沿用现有状态与可用缓存。"
+            )
+        if reason == "restricted":
+            return "页面需要登录或访问受限，本次未获得招聘状态新证据；已沿用现有状态与可用缓存。"
+        return "本次浏览器验证未获得明确招聘状态证据，已沿用现有状态与可用缓存。"
+    return "本次浏览器验证结果未替换现有业务状态，已沿用现有状态与可用缓存。"
+
+
 def _default_registry_path() -> Path:
     raw = os.environ.get("CAREERFLOW_TRUSTED_JOBS_FILE", "").strip()
     if not raw:
@@ -915,6 +949,7 @@ class JobExplorationService:
             detection_method = DETECTION_METHOD_BROWSER
 
         assessments = None
+        execution_results: dict[str, dict[str, str]] = {}
         try:
             assessments = availability.assess_jobs(
                 [job],
@@ -922,48 +957,58 @@ class JobExplorationService:
                 online=True,
                 detection_method=detection_method,
                 force_refresh=True,
+                execution_results=execution_results,
             )
         except Exception as error:  # noqa: BLE001 - 浏览器失败不能影响主业务
             logger.warning("job_browser_verification_failed category=%s", type(error).__name__)
         entry = _availability_entry(assessments.get(record.identity)) if isinstance(assessments, dict) else None
+        raw_entry = _availability_entry(execution_results.get(record.identity))
         if local_closed:
-            if entry is not None and entry["state"] == "open":
+            if (
+                entry is not None
+                and entry["state"] == "open"
+                and raw_entry is not None
+                and raw_entry["state"] == "open"
+            ):
                 _apply_availability(item, entry)
                 message = "实时平台证据显示该岗位已重新开放（来源显示在招，不代表已确认可投递）。"
                 item.source_message = message
                 return JobBrowserVerificationResponse(
                     item=item, updated=True, message=message
                 )
-            if local_entry is not None:
+            if entry is not None:
+                _apply_availability(item, entry)
+            elif local_entry is not None:
                 _apply_availability(item, local_entry)
-            if entry is None:
-                message = "复检失败或结果异常，已保留原有关闭结论；可稍后重试。"
+            if raw_entry is None:
+                message = "本次复检未执行或未获得新的执行结果，已沿用历史有效状态。"
+            elif entry is not None and entry["state"] == "open":
+                message = "本次复检未获得新的开放证据，已沿用历史有效开放状态。"
             else:
                 message = "主动复检未获得明确开放证据，已保留原有关闭结论。"
             item.source_message = message
             return JobBrowserVerificationResponse(
                 item=item, updated=False, message=message
             )
-        if entry is None or (entry["state"] == "unknown" and entry["reason"] in {"probe_error", "skipped"}):
+        if entry is None:
             if local_entry is not None:
                 _apply_availability(item, local_entry)
-            if entry is None or entry["reason"] == "probe_error":
-                message = "浏览器深度验证失败或结果异常，已保留原有状态与可用缓存；可稍后重试。"
-            elif not _browser_probe_available():
-                message = "未安装 Playwright 可选依赖，本次未执行浏览器深度验证；主应用功能不受影响。"
-            elif not _browser_unpinned_network_acknowledged():
-                message = (
-                    "浏览器实际网络出口未能固定到已校验的公网地址，默认拒绝执行；"
-                    "已保留原有状态。请优先启用平台适配器，或由用户明确确认残余网络风险后再启用浏览器能力。"
-                )
-            else:
-                message = (
-                    "浏览器深度验证未执行：未找到可用浏览器、岗位链接不在精确域名白名单内"
-                    "或未满足网络限制；已保留原有状态。"
-                )
+            message = _browser_not_updated_message(raw_entry)
             item.source_message = message
             return JobBrowserVerificationResponse(item=item, updated=False, message=message)
 
+        updated = (
+            raw_entry is not None
+            and raw_entry["state"] in {"open", "closed", "suspect"}
+            and raw_entry == entry
+        )
+        if not updated:
+            _apply_availability(item, entry)
+            message = _browser_not_updated_message(raw_entry)
+            item.source_message = message
+            return JobBrowserVerificationResponse(
+                item=item, updated=False, message=message
+            )
         _apply_availability(item, entry)
         message = _browser_verification_message(entry)
         item.source_message = message

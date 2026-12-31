@@ -119,16 +119,28 @@ class PlatformProbeTests(unittest.TestCase):
             "state": "open", "link": "reachable", "reason": "source_open",
         })
 
-    def test_beisen_api_closed_without_id_field_uses_request_identity(self):
+    def test_beisen_api_closed_requires_matching_target_identity(self):
         job = make_job("beisen-5i5j:1", BEISEN_URL)
-        results, _ = self.run_probe(
-            jobs=[job],
-            handler=lambda request: httpx.Response(200, json={
-                "Code": 200,
-                "Data": {"Status": 2},
-            }),
-        )
-        self.assertEqual(results[job.identity]["state"], "closed")
+        for data in (
+            {"Status": 2},
+            {"Status": 2, "Id": "", "JobAdId": None},
+            {"Status": 2, "Id": True, "JobAdId": False},
+        ):
+            with self.subTest(data=data):
+                results, _ = self.run_probe(
+                    jobs=[job],
+                    handler=lambda request, data=data: httpx.Response(
+                        200, json={"Code": 200, "Data": data}
+                    ),
+                )
+                self.assertEqual(
+                    results[job.identity],
+                    {
+                        "state": "unknown",
+                        "link": "reachable",
+                        "reason": "unverified",
+                    },
+                )
 
     def test_beisen_api_open_requires_matching_target_identity(self):
         job = make_job("beisen-5i5j:1", BEISEN_URL)

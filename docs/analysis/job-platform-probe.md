@@ -259,6 +259,7 @@ python -m unittest tests.test_platform_probe -v
 ## 9. 最终集成整改说明（2026-12-31）
 
 - Hotjob 最终适配器不再仅凭 `state=200` + `postId` 匹配判开放：必须同时满足 `data.canDelivery is True`；`false`、缺失、`null`、字符串和数字均保持 `unknown/reachable/unverified`，不反推断关闭。
-- 北森仍要求 `Data.Status=1` 且目标 `Id`/`JobAdId` 匹配；旧版 HTML 仅在明确停用文案时判关闭。
+- 北森 `Data.Status=1`（开放）与 `Data.Status=2`（关闭）都要求目标 `Id`/`JobAdId` 明确匹配；缺少目标 ID 时保持 `unknown/unverified`，身份冲突为 `probe_error`；旧版 HTML 仅在明确停用文案时判关闭。
+- Hotjob `state=1017` 是平台岗位关闭/不可用的业务码（真实调研中不存在的 postId 也返回同一码），msg 缺失仍可确认目标岗位不可用；不存在的岗位按关闭/不可用处理。
 - 统一调度在 `online` 下允许未过期、带合格原始链接的本地 `CLOSED` 岗位进入受控复检；平台证据明确 OPEN 才能恢复，复检失败或 UNKNOWN 保留原有关闭结论。明确过期（包括同时 CLOSED）始终硬排除。
 - Job Radar 搜索仍使用 `include_closed=False`；恢复入口只覆盖当前请求中已登记的可信岗位，不扫描数据库全部关闭岗位。
