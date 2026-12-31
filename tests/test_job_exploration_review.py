@@ -1,6 +1,7 @@
 """P6-C4 审查整改回归：可信边界、精确交接、分类排序与失效保护。"""
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from datetime import date, datetime, timezone
@@ -96,9 +97,10 @@ class ReviewServiceTests(unittest.TestCase):
         jobs = [social, review, hard, better]
         self.registry.record_jobs(jobs, origin="search", source_label="Job Radar", snapshot_kind="historical_snapshot")
         refs = [JobReference(job_identity=j.identity, snapshot_hash=job_snapshot_hash(j)) for j in jobs]
-        batch = self.service.match_batch(type("Req", (), {
-            "scope": "search", "job_refs": refs, "confirmed": True, "as_of": date(2026, 12, 22)
-        })())
+        with patch.dict(os.environ, {"OFFERPILOT_JOB_CHECK": "off"}, clear=False):
+            batch = self.service.match_batch(type("Req", (), {
+                "scope": "search", "job_refs": refs, "confirmed": True, "as_of": date(2026, 12, 22)
+            })())
         by_id = {m.item.job.source_job_id: m for m in batch.matches}
         self.assertEqual(by_id["social"].category, "condition_match")
         self.assertEqual(by_id["social"].unverifiable_criteria_count, 1)

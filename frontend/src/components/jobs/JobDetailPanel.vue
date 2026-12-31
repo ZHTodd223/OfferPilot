@@ -4,12 +4,14 @@ import { computed } from "vue";
 import { Bookmark, ExternalLink, Sparkles, FileText, ShieldAlert } from "lucide-vue-next";
 import { Button } from "@/components/ui/button";
 import {
+  availabilityMeta,
   CRITERION_KIND_LABELS,
   displayRecruitLabels,
   displaySalary,
   formatDate,
   formatDateTime,
   freshnessLabel,
+  isAvailabilityClosed,
   JOB_STATUS_LABELS,
   MATCH_CATEGORY_META,
   RECRUIT_TYPE_LABELS,
@@ -32,6 +34,8 @@ const emit = defineEmits<{
 
 const salary = computed(() => props.item ? displaySalary(props.item.job) : null);
 const matchMeta = computed(() => props.item ? MATCH_CATEGORY_META[props.item.match_category] : null);
+const availability = computed(() => (props.item ? availabilityMeta(props.item) : null));
+const closedForAi = computed(() => (props.item ? isAvailabilityClosed(props.item) : false));
 const sourceLink = computed(() => props.item?.job.detail_url || props.item?.job.source_url || null);
 const sourceLinkLabel = computed(() => props.item?.job.detail_url ? "岗位详情页" : "原始来源链接");
 const requirementText = computed(() => props.item?.job.requirements?.trim() || "来源未提供招聘要求");
@@ -72,6 +76,7 @@ function displayCriterionRequirement(criterion: CriterionResult): string {
               <span class="rounded-[5px] border border-[#E7E9F2] px-1.5 py-0.5 text-[10px] text-[#7A7F96]">{{ snapshotKindLabel(item.snapshot_kind) }}</span>
               <span v-for="label in recruitLabels" :key="label" class="rounded-[5px] bg-[#F3F4FA] px-1.5 py-0.5 text-[10px] text-[#6B7088]">{{ label }}</span>
               <span v-if="matchMeta" class="rounded-full border px-2 py-0.5 text-[10px] font-medium" :class="matchMeta.className">{{ matchMeta.label }}</span>
+              <span v-if="availability" class="rounded-full border px-2 py-0.5 text-[10px] font-medium" :class="availability.className" data-testid="job-detail-availability">{{ availability.label }}</span>
             </div>
             <h2 class="mt-1 truncate text-[15px] font-semibold text-[#242438]">{{ item.job.title }}</h2>
             <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#7A7F96]">
@@ -93,6 +98,9 @@ function displayCriterionRequirement(criterion: CriterionResult): string {
           <span v-else>原始链接：来源未提供</span>
         </div>
         <p v-if="item.source_message" class="mt-1 text-[10px] text-[#B26A16]">{{ item.source_message }}</p>
+        <p v-if="closedForAi" class="mt-1.5 rounded-[8px] border border-[#F3C7C7] bg-[#FFF1F1] px-2.5 py-1.5 text-[10px] leading-relaxed text-[#C53B3B]" data-testid="job-closed-notice">
+          该岗位{{ availability?.label }}，不会进入批量匹配，也不能发起 AI 深度分析；原有收藏、投递和历史记录保持不变。
+        </p>
         <div v-if="riskFlags.length" class="mt-1 flex flex-wrap gap-1">
           <span v-for="flag in riskFlags" :key="flag" class="inline-flex items-center gap-1 rounded-[5px] bg-[#FFF8EC] px-1.5 py-0.5 text-[10px] text-[#B26A16]"><ShieldAlert :size="10" />{{ flag }}</span>
         </div>
@@ -166,11 +174,11 @@ function displayCriterionRequirement(criterion: CriterionResult): string {
       </div>
 
       <div class="flex shrink-0 flex-wrap items-center gap-2 border-t border-[#ECEEF6] bg-[#FAFAFD] px-4 py-2">
-        <Button size="sm" class="!h-8 !bg-[#6366F1] !text-[11px] hover:!bg-[#5558E3]" :disabled="busy || !item.trusted" @click="emit('ai-analysis')">
+        <Button size="sm" class="!h-8 !bg-[#6366F1] !text-[11px] hover:!bg-[#5558E3]" :disabled="busy || !item.trusted || closedForAi" @click="emit('ai-analysis')">
           <Sparkles :size="12" class="mr-1" />AI 深度分析
         </Button>
-        <Button variant="outline" size="sm" class="!h-8 !text-[11px]" :disabled="busy || !item.trusted" @click="emit('prepare-materials')">准备投递材料</Button>
-        <span class="ml-auto text-[10px] text-[#9AA0B4]">{{ isMock ? "Mock 合成岗位" : "跳转助手后需用户主动发送并授权" }}</span>
+        <Button variant="outline" size="sm" class="!h-8 !text-[11px]" :disabled="busy || !item.trusted || closedForAi" @click="emit('prepare-materials')">准备投递材料</Button>
+        <span class="ml-auto text-[10px] text-[#9AA0B4]">{{ closedForAi ? "已关闭或过期岗位不进入 AI 分析，仍可查看详情与保留收藏" : isMock ? "Mock 合成岗位" : "跳转助手后需用户主动发送并授权" }}</span>
       </div>
     </template>
   </section>

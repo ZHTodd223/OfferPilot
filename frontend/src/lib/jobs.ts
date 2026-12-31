@@ -43,6 +43,62 @@ export const CRITERION_KIND_LABELS: Record<string, string> = {
   deadline: "截止日期",
 };
 
+export interface AvailabilityMeta {
+  label: string;
+  className: string;
+  closed: boolean;
+}
+
+/**
+ * 岗位有效性提示只表达“已关闭/已过期/链接异常/待核实/无原始链接”，
+ * 当前检测器没有确认在招的能力，禁止生成“已验证在招/确认可投递”等文案。
+ */
+export function availabilityMeta(
+  item: Pick<JobItem, "availability_state" | "availability_reason" | "availability_link">,
+): AvailabilityMeta | null {
+  switch (item.availability_state) {
+    case "closed":
+      return {
+        label: "来源已关闭",
+        className: "border-[#F3C7C7] bg-[#FFF1F1] text-[#C53B3B]",
+        closed: true,
+      };
+    case "expired":
+      return {
+        label: "已超过截止日期",
+        className: "border-[#F3D9B1] bg-[#FFF8EC] text-[#B26A16]",
+        closed: true,
+      };
+    case "suspect":
+      return {
+        label: "原链接异常",
+        className: "border-[#F3D9B1] bg-[#FFF8EC] text-[#B26A16]",
+        closed: false,
+      };
+    case "unknown":
+      if (item.availability_reason === "no_url" || item.availability_link === "missing") {
+        return {
+          label: "暂无原始链接",
+          className: "border-[#E3E5F0] bg-[#F5F6FA] text-[#7A7F96]",
+          closed: false,
+        };
+      }
+      return {
+        label: "招聘状态待核实",
+        className: "border-[#E3E5F0] bg-[#F5F6FA] text-[#7A7F96]",
+        closed: false,
+      };
+    default:
+      return null;
+  }
+}
+
+export function isAvailabilityClosed(
+  item: Pick<JobItem, "availability_state">,
+): boolean {
+  return item.availability_state === "closed" || item.availability_state === "expired";
+}
+
 /** 招聘类型只展示中文用户文案，避免英文枚举与中文来源标签重复。 */
 export function displayRecruitLabels(job: Job): string[] {
   const labels = job.recruit_labels.map((label) => label.trim()).filter(Boolean);

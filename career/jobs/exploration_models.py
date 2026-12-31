@@ -12,6 +12,8 @@ from career.jobs.models import Job, RecruitType
 from career.matching.models import CriterionResult, PreferenceMismatch
 
 SOURCE_LABELS = {"job_radar": "Job Radar", "offerdao": "OfferDao", "manual": "手动导入"}
+JobAvailabilityState = Literal["closed", "expired", "suspect", "unknown"]
+JobAvailabilityLink = Literal["missing", "unchecked", "reachable", "broken", "restricted", "error"]
 MATCH_CATEGORY_ORDER = ("condition_match", "needs_review", "hard_mismatch", "unmatched")
 MATCH_CATEGORY_LABELS = {
     "condition_match": "条件匹配",
@@ -75,6 +77,21 @@ class JobExplorationItem(BaseModel):
     match_label: str = "尚未匹配"
     trusted: bool = True
     risk_flags: list[str] = Field(default_factory=list)
+    availability_state: JobAvailabilityState | None = None
+    availability_reason: str | None = None
+    availability_link: JobAvailabilityLink | None = None
+
+
+class MatchExcludedJob(BaseModel):
+    """批量匹配前已明确关闭或过期的岗位；保留引用以便前端更新提示，不删除历史。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_identity: str
+    snapshot_hash: str
+    state: Literal["closed", "expired"]
+    reason: str = "unverified"
+    link: JobAvailabilityLink | None = None
 
 
 class SourceSearchStatus(BaseModel):
@@ -186,6 +203,8 @@ class MatchBatchResponse(BaseModel):
     counts: dict[str, int]
     matches: list[JobMatchItem]
     job_refs: list[JobReference] = Field(default_factory=list)
+    excluded: list[MatchExcludedJob] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
     is_current: bool = True
     stale_reason: str | None = None
 
