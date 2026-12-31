@@ -1,6 +1,6 @@
 /** P6-C9 系统设置：真实配置中心与合成演示共用的接口类型。 */
 
-export type SettingsGroup = 'ai' | 'mail' | 'offerdao' | 'jobradar' | 'embedding' | 'memory' | 'database'
+export type SettingsGroup = 'ai' | 'mail' | 'offerdao' | 'jobradar' | 'embedding' | 'memory' | 'database' | 'proxy'
 export type SettingsSectionKey = 'ai' | 'mail' | 'sources' | 'knowledge' | 'system'
 export type SettingsTestGroup = 'ai' | 'mail' | 'offerdao' | 'jobradar' | 'embedding' | 'database'
 
@@ -136,6 +136,23 @@ export interface MemorySection {
   pending_restart: boolean
 }
 
+export interface ProxySettingsPublic {
+  configured: boolean
+  enabled: boolean
+  http_proxy_configured: boolean
+  https_proxy_configured: boolean
+  http_proxy_endpoint: string
+  https_proxy_endpoint: string
+  no_proxy: string
+}
+
+export interface ProxySection {
+  configured: boolean
+  saved: ProxySettingsPublic
+  runtime: ProxySettingsPublic
+  pending_restart: boolean
+}
+
 export interface DatabaseSection {
   configured: boolean
   saved: DatabaseSettingsPublic
@@ -180,6 +197,7 @@ export interface SettingsOverview {
   embedding: EmbeddingSection
   memory: MemorySection
   database: DatabaseSection
+  proxy: ProxySection
 }
 
 export interface SettingsTestResult {
@@ -266,6 +284,14 @@ export interface DatabaseForm {
   acknowledge_no_migration: boolean
 }
 
+export interface ProxyForm {
+  enabled: boolean
+  http_proxy: string
+  https_proxy: string
+  no_proxy: string
+  clear_secret: boolean
+}
+
 export interface SettingsForms {
   ai: AiForm
   mail: MailForm
@@ -274,6 +300,7 @@ export interface SettingsForms {
   embedding: EmbeddingForm
   memory: MemoryForm
   database: DatabaseForm
+  proxy: ProxyForm
 }
 
 export type SettingsBusyKind = 'test' | 'save' | 'models' | 'schema' | 'index' | 'update' | null
@@ -290,5 +317,6 @@ export function emptySettingsForms(): SettingsForms {
       storage_backend: 'memory', host: '', port: '3306', database: '', user: '', password: '',
       clear_secret: false, confirm_secret_reuse: false, acknowledge_no_migration: false,
     },
+    proxy: { enabled: false, http_proxy: '', https_proxy: '', no_proxy: '', clear_secret: false },
   }
 }

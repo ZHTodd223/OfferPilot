@@ -23,11 +23,10 @@ function apiUrl(path: string): string {
   return `${API_BASE}${path}`
 }
 
-async function errorFromResponse(response: Response): Promise<ResumeApiError> {
-  let code = `http_${response.status}`
-  let message = `请求失败（HTTP ${response.status}）`
+function errorFromResponse(status: number, text: string): ResumeApiError {
+  let code = `http_${status}`
+  let message = `请求失败（HTTP ${status}）`
   try {
-    const text = await response.text()
     if (text) {
       const payload = JSON.parse(text) as { detail?: unknown }
       const detail = payload.detail
@@ -48,7 +47,7 @@ async function errorFromResponse(response: Response): Promise<ResumeApiError> {
   } catch {
     // 只展示受控的业务错误文本，不把响应内容当 HTML。
   }
-  return new ResumeApiError(response.status, code, message)
+  return new ResumeApiError(status, code, message)
 }
 
 async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -67,17 +66,41 @@ async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> 
   } catch {
     throw new ResumeApiError(0, 'network_error', '无法连接本地后端服务，请确认 FastAPI 已启动。')
   }
-  if (!response.ok) throw await errorFromResponse(response)
+  if (!response.ok) throw errorFromResponse(response.status, await response.text().catch(() => ''))
   return (await response.json()) as T
 }
 
 export const resumeApi = {
   getWorkspace: () => requestJson<ResumeWorkspace>('/api/resumes/workspace'),
-  upload: (file: File) => {
-    const form = new FormData()
-    form.append('file', file, file.name)
-    return requestJson<ResumeWorkspace>('/api/resumes/upload', { method: 'POST', body: form })
-  },
+  upload: (file: File, onProgress?: (percent: number | null) => void) =>
+    new Promise<ResumeWorkspace>((resolve, reject) => {
+      const form = new FormData()
+      form.append('file', file, file.name)
+      const xhr = new XMLHttpRequest()
+      if (onProgress) {
+        xhr.upload.onprogress = (event) => {
+          if (event.lengthComputable && event.total > 0) {
+            onProgress(Math.floor((event.loaded / event.total) * 100))
+          }
+        }
+        xhr.upload.onload = () => onProgress(null)
+      }
+      xhr.onload = () => {
+        if (xhr.status < 200 || xhr.status >= 300) {
+          reject(errorFromResponse(xhr.status, xhr.responseText))
+          return
+        }
+        try {
+          resolve(JSON.parse(xhr.responseText) as ResumeWorkspace)
+        } catch {
+          reject(new ResumeApiError(xhr.status, 'invalid_response', '无法读取上传结果，请刷新简历页面。'))
+        }
+      }
+      xhr.onerror = () => reject(new ResumeApiError(0, 'network_error', '无法连接本地后端服务，请确认 FastAPI 已启动。'))
+      xhr.open('POST', apiUrl('/api/resumes/upload'))
+      xhr.setRequestHeader('Accept', 'application/json')
+      xhr.send(form)
+    }),
   extractDraft: (expectedRevision: number, consented: boolean) =>
     requestJson<ResumeWorkspace>('/api/resumes/draft/extract', {
       method: 'POST',
@@ -88,6 +111,8 @@ export const resumeApi = {
       method: 'PATCH',
       body: JSON.stringify({ expected_revision: expectedRevision, profile, preferences }),
     }),
+  discardDraft: (expectedRevision: number) =>
+    requestJson<ResumeWorkspace>(`/api/resumes/draft?expected_revision=${expectedRevision}`, { method: 'DELETE' }),
   confirmDraft: (expectedRevision: number, acknowledged: boolean) =>
     requestJson<ResumeWorkspace>('/api/resumes/draft/confirm', {
       method: 'POST',

@@ -356,11 +356,24 @@ class ExtractionAndEvidenceTests(unittest.TestCase):
         with self.assertRaises(ResumeWorkflowError):
             ResumeService().extract("not a record")
 
+    def test_model_timeout_leaves_resume_ready_to_retry(self):
+        import httpx
+        from openai import APITimeoutError
+
+        model = FakeStructuredModel(error=APITimeoutError(request=httpx.Request("POST", "https://example.invalid")))
+        service = ResumeService(model=model)
+        record = service.import_text(EXTRACTION_TEXT)
+        with self.assertRaisesRegex(ResumeExtractionError, "模型响应超时"):
+            service.extract(record)
+        self.assertFalse(record.extracted)
+        model.error = None
+        self.assertTrue(service.extract(record).extracted)
+
     def test_default_model_comes_from_existing_factory(self):
         model = FakeStructuredModel()
         with patch("career.resume.service.get_chat_model", return_value=model) as factory:
             result = ResumeService().extract(ResumeService().import_text(EXTRACTION_TEXT))
-        factory.assert_called_once_with()
+        factory.assert_called_once_with(max_retries=0)
         self.assertTrue(result.extracted)
 
     def test_missing_fields_are_empty(self):

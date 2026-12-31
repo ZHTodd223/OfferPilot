@@ -53,9 +53,9 @@ export function useRealResumeWorkspace(): ResumeWorkspaceController {
     }
   }
 
-  async function uploadResume(file: File): Promise<boolean> {
+  async function uploadResume(file: File, onProgress?: (percent: number | null) => void): Promise<boolean> {
     return runBusy('upload', async () => {
-      workspace.value = await resumeApi.upload(file)
+      workspace.value = await resumeApi.upload(file, onProgress)
       notice.value = 'PDF 原文已解析并保存为草稿，尚未发送给外部模型。'
       return true
     })
@@ -79,6 +79,14 @@ export function useRealResumeWorkspace(): ResumeWorkspaceController {
     return runBusy('save', async () => {
       workspace.value = await resumeApi.updateDraft(expectedRevision, profile, preferences)
       notice.value = '草稿已保存；用户修改和补充的信息已清除对应原文证据。'
+      return true
+    })
+  }
+
+  async function discardDraft(expectedRevision: number): Promise<boolean> {
+    return runBusy('discard', async () => {
+      workspace.value = await resumeApi.discardDraft(expectedRevision)
+      notice.value = '已取消草稿。'
       return true
     })
   }
@@ -137,6 +145,7 @@ export function useRealResumeWorkspace(): ResumeWorkspaceController {
     uploadResume,
     extractDraft,
     saveDraft,
+    discardDraft,
     confirmDraft,
     loadVersions,
     getVersion,

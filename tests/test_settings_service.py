@@ -41,6 +41,7 @@ from career.settings.schemas import (
     MemorySave,
     OfferDaoCandidate,
     OfferDaoSave,
+    ProxySave,
 )
 from career.settings.service import SettingsService
 from career.settings.store import (
@@ -916,6 +917,73 @@ class AddressPolicyTests(SettingsServiceTestBase):
         finally:
             client.close()
 
+
+class ProxySettingsTests(SettingsServiceTestBase):
+    def test_save_applies_environment_without_echoing_credentials(self):
+        service = self.make_service()
+        baseline_no_proxy = os.environ.get("NO_PROXY")
+        with patch.dict(os.environ, {}, clear=False):
+            response = service.save_proxy(ProxySave(
+                expected_revision=0, enabled=True,
+                http_proxy="http://proxy-user:proxy-secret-xyz@127.0.0.1:7890",
+                https_proxy="http://127.0.0.1:7890",
+                no_proxy="127.0.0.1,localhost",
+            ))
+            self.assertEqual(os.environ["HTTP_PROXY"], "http://proxy-user:proxy-secret-xyz@127.0.0.1:7890")
+            self.assertEqual(os.environ["HTTPS_PROXY"], "http://127.0.0.1:7890")
+            self.assertEqual(os.environ["NO_PROXY"], "127.0.0.1,localhost")
+            self.assertEqual(os.environ["http_proxy"], os.environ["HTTP_PROXY"])
+            self.assertEqual(os.environ["https_proxy"], os.environ["HTTPS_PROXY"])
+            serialized = json.dumps(response["overview"], ensure_ascii=False)
+            self.assertNotIn("proxy-secret-xyz", serialized)
+            self.assertNotIn("proxy-user", serialized)
+            self.assertEqual(response["overview"]["proxy"]["saved"]["http_proxy_endpoint"], "http://127.0.0.1:7890")
+            self.assertTrue(response["overview"]["proxy"]["runtime"]["configured"])
+            self.assertEqual(response["overview"]["pending_restart"], [])
+            self.assertFalse(response["result"]["restart_required"])
+
+            off = service.save_proxy(ProxySave(expected_revision=1, enabled=False))
+            self.assertNotIn("HTTP_PROXY", os.environ)
+            self.assertNotIn("HTTPS_PROXY", os.environ)
+            self.assertEqual(os.environ.get("NO_PROXY"), baseline_no_proxy)
+            self.assertFalse(off["overview"]["proxy"]["runtime"]["configured"])
+            self.assertTrue(off["overview"]["proxy"]["saved"]["http_proxy_configured"])
+
+    def test_disable_restores_preexisting_environment(self):
+        with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:7890"}, clear=False):
+            service = self.make_service()
+            service.save_proxy(ProxySave(expected_revision=0, enabled=True, https_proxy="http://127.0.0.1:7891"))
+            self.assertEqual(os.environ["HTTPS_PROXY"], "http://127.0.0.1:7891")
+            service.save_proxy(ProxySave(expected_revision=1, enabled=False))
+            self.assertEqual(os.environ.get("HTTP_PROXY"), "http://127.0.0.1:7890")
+            self.assertNotIn("HTTPS_PROXY", os.environ)
+
+    def test_proxy_validation_and_revision_check(self):
+        service = self.make_service()
+        with patch.dict(os.environ, {}, clear=False):
+            for payload in (
+                ProxySave(expected_revision=0, enabled=True),
+                ProxySave(expected_revision=0, enabled=True, http_proxy="socks5://127.0.0.1:7890"),
+                ProxySave(expected_revision=0, enabled=True, http_proxy="http://127.0.0.1:99999"),
+                ProxySave(expected_revision=0, no_proxy="127.0.0.1 localhost"),
+            ):
+                with self.subTest(payload=payload):
+                    with self.assertRaises(SettingsValidationError):
+                        service.save_proxy(payload)
+            with self.assertRaises(SettingsRevisionConflict):
+                service.save_proxy(ProxySave(expected_revision=1, enabled=False))
+            self.assertEqual(service.overview()["revision"], 0)
+
+    def test_startup_applies_persisted_proxy_settings(self):
+        settings = self.make_settings(
+            careerflow_proxy_enabled=True,
+            careerflow_proxy_http="http://127.0.0.1:7890",
+            careerflow_proxy_https="http://127.0.0.1:7890",
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            self.make_service(settings)
+            self.assertEqual(os.environ["HTTP_PROXY"], "http://127.0.0.1:7890")
+            self.assertEqual(os.environ["HTTPS_PROXY"], "http://127.0.0.1:7890")
 
 
 if __name__ == "__main__":

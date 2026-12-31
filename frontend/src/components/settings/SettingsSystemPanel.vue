@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Database, HardDrive, KeyRound, Search, Server } from 'lucide-vue-next'
+import { Database, Globe, HardDrive, KeyRound, Search, Server } from 'lucide-vue-next'
 import { Button } from '@/components/ui/button'
 import { formatDateTimeCn } from '@/lib/applications'
 import SettingsResultBox from './SettingsResultBox.vue'
@@ -12,6 +12,7 @@ const props = defineProps<{ controller: SettingsController }>()
 const controller = props.controller
 const state = controller.state
 const form = state.forms.database
+const proxyForm = state.forms.proxy
 
 const section = computed(() => state.overview?.database ?? null)
 const overview = computed(() => state.overview)
@@ -22,6 +23,14 @@ const needsReuseConfirm = computed(() => controller.requiresSecretReuse('databas
 const keyBlocked = computed(() => needsReuseConfirm.value && !form.confirm_secret_reuse)
 const canTest = computed(() => !busy.value && !keyBlocked.value && Boolean(form.host.trim() && form.database.trim() && form.user.trim()))
 const canSave = computed(() => !busy.value && !keyBlocked.value && controller.dirtyFlags.value.database && form.acknowledge_no_migration)
+const proxySection = computed(() => state.overview?.proxy ?? null)
+const proxyBusy = computed(() => Boolean(state.busy.proxy))
+const proxySave = computed(() => state.saveResults.proxy)
+const proxyCanSave = computed(() => !proxyBusy.value && controller.dirtyFlags.value.proxy
+  && (!proxyForm.enabled || Boolean(
+    proxyForm.http_proxy.trim() || proxyForm.https_proxy.trim()
+    || proxySection.value?.saved.http_proxy_configured || proxySection.value?.saved.https_proxy_configured,
+  )))
 const runtime = computed(() => section.value?.runtime ?? null)
 const saved = computed(() => section.value?.saved ?? null)
 const vector = computed(() => overview.value?.embedding.vector ?? null)
@@ -198,6 +207,88 @@ function formatBytes(value: number | null): string {
   <section class="settings-card">
     <div class="settings-card-head">
       <div class="flex min-w-0 items-start gap-3">
+        <span class="settings-card-icon"><Globe :size="16" /></span>
+        <div class="min-w-0">
+          <h3 class="settings-card-title">网络代理</h3>
+        </div>
+      </div>
+      <div class="settings-section-status" style="padding-top: 0">
+        <span class="settings-status" :class="proxySection?.saved.configured ? 'is-ok' : 'is-off'">
+          {{ proxySection?.saved.configured ? '已启用' : '未启用' }}
+        </span>
+      </div>
+    </div>
+
+    <div class="settings-kv-grid" style="margin-top: 12px; margin-bottom: 14px">
+      <div class="settings-kv">
+        <span class="settings-kv-label">当前 HTTP 代理</span>
+        <span class="settings-kv-value is-mono" :class="{ 'is-muted': !proxySection?.runtime.http_proxy_endpoint }">{{ proxySection?.runtime.http_proxy_endpoint || '未配置' }}</span>
+      </div>
+      <div class="settings-kv">
+        <span class="settings-kv-label">当前 HTTPS 代理</span>
+        <span class="settings-kv-value is-mono" :class="{ 'is-muted': !proxySection?.runtime.https_proxy_endpoint }">{{ proxySection?.runtime.https_proxy_endpoint || '未配置' }}</span>
+      </div>
+      <div class="settings-kv is-wide">
+        <span class="settings-kv-label">绕过代理的主机</span>
+        <span class="settings-kv-value is-mono" :class="{ 'is-muted': !proxySection?.runtime.no_proxy }">{{ proxySection?.runtime.no_proxy || '未配置' }}</span>
+      </div>
+    </div>
+
+    <div class="settings-form">
+      <label class="settings-check">
+        <input v-model="proxyForm.enabled" type="checkbox" :disabled="proxyBusy" data-testid="settings-proxy-enabled" />
+        <span>启用出站 HTTP 代理（保存后立即生效，无需重启）</span>
+      </label>
+      <div class="settings-form-grid">
+        <label class="settings-field">
+          <span class="settings-label">
+            <span>HTTP 代理地址</span>
+            <span class="settings-status" :class="proxySection?.saved.http_proxy_configured ? 'is-ok' : 'is-off'">
+              {{ proxySection?.saved.http_proxy_configured ? '已配置' : '未配置' }}
+            </span>
+          </span>
+          <input v-model="proxyForm.http_proxy" class="settings-input is-mono" type="text" autocomplete="off" spellcheck="false" placeholder="例如 http://127.0.0.1:7890" :disabled="proxyBusy || proxyForm.clear_secret" data-testid="settings-proxy-http" />
+        </label>
+        <label class="settings-field">
+          <span class="settings-label">
+            <span>HTTPS 代理地址</span>
+            <span class="settings-status" :class="proxySection?.saved.https_proxy_configured ? 'is-ok' : 'is-off'">
+              {{ proxySection?.saved.https_proxy_configured ? '已配置' : '未配置' }}
+            </span>
+          </span>
+          <input v-model="proxyForm.https_proxy" class="settings-input is-mono" type="text" autocomplete="off" spellcheck="false" placeholder="例如 http://127.0.0.1:7890" :disabled="proxyBusy || proxyForm.clear_secret" data-testid="settings-proxy-https" />
+        </label>
+        <label class="settings-field is-full">
+          <span class="settings-label">不使用代理的主机 <small>NO_PROXY，可选</small></span>
+          <input v-model="proxyForm.no_proxy" class="settings-input is-mono" type="text" autocomplete="off" spellcheck="false" placeholder="127.0.0.1,localhost" :disabled="proxyBusy" data-testid="settings-proxy-no-proxy" />
+        </label>
+      </div>
+      <p class="settings-hint">
+        留空保留原代理地址；启用后写入后端进程代理环境变量，对 Job Radar 快照更新、OfferDao 等出站请求生效。
+        GitHub 下载与 HTTPS 服务需要填写 HTTPS 代理地址；代理地址含用户名密码时不会在页面中回显凭据。
+      </p>
+      <label v-if="proxySection?.saved.http_proxy_configured || proxySection?.saved.https_proxy_configured" class="settings-check">
+        <input v-model="proxyForm.clear_secret" type="checkbox" :disabled="proxyBusy" data-testid="settings-proxy-clear" />
+        <span>清除已保存的代理地址</span>
+      </label>
+
+      <SettingsResultBox v-if="proxySave" :ok="proxySave.ok" :message="proxySave.message" @close="state.saveResults.proxy = null" />
+
+      <div class="settings-actions">
+        <span class="settings-actions-spacer" />
+        <Button variant="outline" size="sm" :disabled="proxyBusy || !controller.dirtyFlags.value.proxy" data-testid="settings-proxy-cancel" @click="controller.reset('proxy')">
+          取消修改
+        </Button>
+        <Button size="sm" :disabled="!proxyCanSave" data-testid="settings-proxy-save" @click="void controller.save('proxy')">
+          {{ state.busy.proxy === 'save' ? '保存中…' : '保存配置' }}
+        </Button>
+      </div>
+    </div>
+  </section>
+
+  <section class="settings-card">
+    <div class="settings-card-head">
+      <div class="flex min-w-0 items-start gap-3">
         <span class="settings-card-icon"><Server :size="16" /></span>
         <div class="min-w-0">
           <h3 class="settings-card-title">系统状态</h3>
@@ -228,6 +319,10 @@ function formatBytes(value: number | null): string {
       <div class="settings-kv">
         <span class="settings-kv-label">长期记忆</span>
         <span class="settings-kv-value">{{ overview?.runtime.long_term_memory_enabled ? '已启用' : '已停用' }}</span>
+      </div>
+      <div class="settings-kv">
+        <span class="settings-kv-label">出站代理</span>
+        <span class="settings-kv-value">{{ proxySection?.runtime.configured ? '已启用' : '未启用' }}</span>
       </div>
       <div class="settings-kv">
         <span class="settings-kv-label">项目名称与版本</span>

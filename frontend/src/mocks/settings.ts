@@ -19,6 +19,7 @@ interface MockSaved {
   embedding: { base_url: string; model_name: string; api_key: string }
   memory: { long_term_memory_enabled: boolean }
   database: { storage_backend: 'memory' | 'mysql'; host: string; port: number; database: string; user: string; password: string }
+  proxy: { enabled: boolean; http_proxy: string; https_proxy: string; no_proxy: string }
 }
 
 const INITIAL_SAVED: MockSaved = {
@@ -29,6 +30,7 @@ const INITIAL_SAVED: MockSaved = {
   embedding: { base_url: 'https://embed.demo.invalid/v1', model_name: 'offerpilot-demo-embed', api_key: 'mock-embed-key' },
   memory: { long_term_memory_enabled: true },
   database: { storage_backend: 'memory', host: '127.0.0.1', port: 3306, database: 'careerflow_demo', user: 'root', password: 'mock-db-password' },
+  proxy: { enabled: false, http_proxy: '', https_proxy: '', no_proxy: '127.0.0.1,localhost' },
 }
 
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value)) as T
@@ -143,7 +145,7 @@ export function createMockSettingsTransport(): SettingsTransport {
   }
 
   function pendingGroups(): SettingsGroup[] {
-    return (['ai', 'mail', 'offerdao', 'jobradar', 'embedding', 'memory', 'database'] as SettingsGroup[]).filter(
+    return (['ai', 'mail', 'offerdao', 'jobradar', 'embedding', 'memory', 'database', 'proxy'] as SettingsGroup[]).filter(
       (group) => JSON.stringify(saved[group]) !== JSON.stringify(runtime[group]),
     )
   }
@@ -172,6 +174,15 @@ export function createMockSettingsTransport(): SettingsTransport {
       configured: Boolean(value.api_key), api_key_configured: Boolean(value.api_key),
     })
     const publicJobradar = (value: MockSaved['jobradar']) => ({ configured: Boolean(value.home), ...value })
+    const publicProxy = (value: MockSaved['proxy']) => ({
+      configured: Boolean(value.enabled && (value.http_proxy || value.https_proxy)),
+      enabled: value.enabled,
+      http_proxy_configured: Boolean(value.http_proxy),
+      https_proxy_configured: Boolean(value.https_proxy),
+      http_proxy_endpoint: value.http_proxy,
+      https_proxy_endpoint: value.https_proxy,
+      no_proxy: value.no_proxy,
+    })
     const publicDatabase = (value: MockSaved['database']) => ({
       configured: Boolean(value.host && value.database && value.user),
       storage_backend: value.storage_backend, host: value.host, port: value.port,
@@ -245,6 +256,11 @@ export function createMockSettingsTransport(): SettingsTransport {
         pending_restart: pending.includes('database'), required_tables: requiredTables,
         schema_contract_error: '', write_permission_verified: false,
         note: '切换或修改数据库配置不会自动迁移旧业务记录；保存后需重启后端生效。',
+      },
+      proxy: {
+        configured: Boolean(saved.proxy.enabled && (saved.proxy.http_proxy || saved.proxy.https_proxy)),
+        saved: publicProxy(saved.proxy), runtime: publicProxy(runtime.proxy),
+        pending_restart: pending.includes('proxy'),
       },
     }
   }
@@ -332,6 +348,16 @@ export function createMockSettingsTransport(): SettingsTransport {
     if (group === 'memory') {
       return { values: { long_term_memory_enabled: payload.long_term_memory_enabled === true }, target: '长期记忆开关' }
     }
+    if (group === 'proxy') {
+      const current = saved.proxy
+      const clear = payload.clear_secret === true
+      const httpProxy = clear ? '' : (String(payload.http_proxy ?? '').trim() || current.http_proxy)
+      const httpsProxy = clear ? '' : (String(payload.https_proxy ?? '').trim() || current.https_proxy)
+      const enabled = payload.enabled === true
+      const values = { enabled, http_proxy: httpProxy, https_proxy: httpsProxy, no_proxy: String(payload.no_proxy ?? '').trim() }
+      if (enabled && !httpProxy && !httpsProxy) failed(422, 'settings_invalid', '启用代理时请至少填写 HTTP 或 HTTPS 代理地址。')
+      return { values, target: enabled ? (httpsProxy || httpProxy || '未填写') : '未启用' }
+    }
     failed(422, 'settings_invalid', '未知设置分组。')
   }
 
@@ -389,6 +415,7 @@ export function createMockSettingsTransport(): SettingsTransport {
       if (group === 'memory') message = saved.memory.long_term_memory_enabled ? '长期记忆已启用（合成演示）。' : '长期记忆已停用（合成演示）；已有偏好向量和知识库保留，未删除。'
       if (group === 'embedding') message = overview.embedding.vector.status === 'incompatible' ? 'Embedding 配置已保存（合成演示）。检测到旧向量索引与当前模型不兼容：将使用独立索引，旧索引保留；请重新构建知识库。' : 'Embedding 配置已保存并生效（合成演示）。'
       if (group === 'mail') message = `邮箱配置已保存并生效（合成演示）。当前同步隔离标识：${saved.mail.account_id} / ${saved.mail.mailbox}。`
+      if (group === 'proxy') message = saved.proxy.enabled ? '代理配置已保存并立即生效（合成演示）。' : '代理配置已保存并停用（合成演示）。'
       return { overview, result: { ok: true, group, message, restart_required: restartRequired, applied: !restartRequired } }
     },
     async test(group: SettingsTestGroup, payload: Record<string, unknown>): Promise<SettingsTestResult> {

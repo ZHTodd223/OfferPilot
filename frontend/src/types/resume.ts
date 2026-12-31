@@ -122,13 +122,14 @@ export interface ResumeWorkspaceController {
   notice: import('vue').Ref<string>
   isMock: boolean
   loadWorkspace: () => Promise<boolean>
-  uploadResume: (file: File) => Promise<boolean>
+  uploadResume: (file: File, onProgress?: (percent: number | null) => void) => Promise<boolean>
   extractDraft: (consented: boolean) => Promise<boolean>
   saveDraft: (
     profile: ResumeProfile,
     preferences: JobPreferences,
     expectedRevision: number,
   ) => Promise<boolean>
+  discardDraft: (expectedRevision: number) => Promise<boolean>
   confirmDraft: (acknowledged: boolean, expectedRevision: number) => Promise<boolean>
   loadVersions: () => Promise<boolean>
   getVersion: (versionId: string) => Promise<ResumeVersionDetail | null>

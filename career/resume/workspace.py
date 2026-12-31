@@ -48,6 +48,9 @@ class ResumeWorkspaceService:
     def get_workspace(self) -> StoredResumeWorkspace | None:
         return self.store.get_workspace()
 
+    def discard_draft(self, expected_revision: int) -> StoredResumeWorkspace:
+        return self.store.discard_draft(expected_revision)
+
     def upload(self, filename: str, data: bytes) -> StoredResumeWorkspace:
         """只解析并保存草稿；不调用模型，不更改当前生效版本。"""
         record = self.resume_service.load_file(filename, data)
@@ -60,9 +63,11 @@ class ResumeWorkspaceService:
             raise ResumeConsentRequiredError(
                 "上传文件不代表同意外发。请先明确勾选同意，才能将简历文本发送给外部模型提取。"
             )
-        with self._extract_lock:
+        if not self._extract_lock.acquire(blocking=False):
+            raise ResumeConflictError("已有简历正在提取，请稍等片刻。")
+        try:
             workspace = self.store.get_workspace()
-            if workspace is None:
+            if workspace is None or workspace.record is None:
                 raise ResumeNotFoundError("当前没有可提取的简历草稿，请先上传 PDF。")
             if workspace.record.revision != expected_revision:
                 raise ResumeConflictError("简历草稿已更新，请刷新后重新确认授权。")
@@ -70,6 +75,8 @@ class ResumeWorkspaceService:
                 raise ResumeConflictError("当前草稿已完成信息提取；如需重新提取，请上传新的 PDF。")
             updated = self.resume_service.extract(workspace.record)
             return self.store.save_draft(updated, expected_revision=expected_revision)
+        finally:
+            self._extract_lock.release()
 
     def update_draft(
         self,
@@ -78,7 +85,7 @@ class ResumeWorkspaceService:
         preferences: JobPreferences,
     ) -> StoredResumeWorkspace:
         workspace = self.store.get_workspace()
-        if workspace is None:
+        if workspace is None or workspace.record is None:
             raise ResumeNotFoundError("当前没有可编辑的简历草稿，请先上传 PDF。")
         if workspace.record.revision != expected_revision:
             raise ResumeConflictError("简历草稿已更新，请刷新后再编辑。")
@@ -109,7 +116,7 @@ class ResumeWorkspaceService:
 
     def get_page(self, page: int, *, expected_revision: int | None = None) -> tuple[str, int]:
         workspace = self.store.get_workspace()
-        if workspace is None:
+        if workspace is None or workspace.record is None:
             raise ResumeNotFoundError("当前没有简历原文。")
         if expected_revision is not None and workspace.record.revision != expected_revision:
             raise ResumeConflictError("简历草稿已更新，请刷新后再查看原文。")

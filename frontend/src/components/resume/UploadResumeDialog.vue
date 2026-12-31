@@ -9,6 +9,7 @@ import { formatFileSize } from '@/lib/resume'
 const props = defineProps<{
   open: boolean
   busy: boolean
+  progress: number | null
   error: string
   active: ResumeVersionDetail | null
   hasUnconfirmedDraft: boolean
@@ -39,7 +40,7 @@ function validateFile(file: File): string {
   return ''
 }
 function chooseFile(file: File | undefined): void {
-  if (!file) return
+  if (!file || props.busy) return
   const message = validateFile(file)
   if (message) {
     localError.value = message
@@ -116,7 +117,14 @@ function setOpen(open: boolean): void {
             <span>仅支持文本型 PDF · 最大 5 MB / 20 页</span>
           </template>
         </div>
-        <p class="dialog-hint">不提供 OCR。扫描版、加密、损坏或没有文本的 PDF 会明确提示并允许重新选择。</p>
+        <div v-if="busy" class="upload-progress">
+          <div class="progress-status">
+            <span id="resume-upload-stage" role="status">{{ progress === null ? '正在解析并保存简历…' : '正在上传文件…' }}</span>
+            <span v-if="progress !== null" aria-hidden="true">{{ progress }}%</span>
+          </div>
+          <progress :value="progress ?? undefined" max="100" aria-labelledby="resume-upload-stage" />
+        </div>
+        <p v-else class="dialog-hint">不提供 OCR。扫描版、加密、损坏或没有文本的 PDF 会明确提示并允许重新选择。</p>
         <div v-if="localError || error" class="form-error" role="alert"><CircleAlert :size="14" /><span>{{ localError || error }}</span></div>
       </div>
       <div class="dialog-foot">
@@ -124,7 +132,7 @@ function setOpen(open: boolean): void {
         <Button :disabled="busy || !selectedFile" @click="submitUpload">
           <LoaderCircle v-if="busy" :size="14" class="spin" />
           <Upload v-else :size="14" />
-          {{ busy ? '正在解析…' : '上传并解析原文' }}
+          {{ busy ? '处理中…' : '上传并解析原文' }}
         </Button>
       </div>
     </DialogContent>
@@ -153,6 +161,9 @@ function setOpen(open: boolean): void {
 .file-copy span { color: #8589a0; font-size: 10.5px; }
 .remove-file { display: inline-flex; width: 28px; height: 28px; align-items: center; justify-content: center; border: 0; border-radius: 7px; background: transparent; color: #8589a0; }
 .remove-file:hover { background: #eef0f7; color: #383b58; }
+.upload-progress { display: grid; gap: 6px; color: #4b5070; font-size: 12px; }
+.progress-status { display: flex; justify-content: space-between; gap: 8px; }
+.upload-progress progress { width: 100%; height: 9px; accent-color: #6366f1; }
 .dialog-hint { margin: 0; color: #8a8ea4; font-size: 10.5px; line-height: 1.65; }
 .form-error { display: flex; align-items: flex-start; gap: 6px; padding: 9px 10px; border: 1px solid #f0cdcb; border-radius: 8px; background: #fff5f4; color: #a74646; font-size: 11.5px; line-height: 1.55; }
 .dialog-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 12px 22px 18px; border-top: 1px solid #eef0f6; }

@@ -159,6 +159,19 @@ export function useMockResumeWorkspace(): ResumeWorkspaceController {
     })
   }
 
+  async function discardDraft(expectedRevision: number): Promise<boolean> {
+    return runBusy('discard', async () => {
+      const current = workspace.value
+      if (!current?.draft || current.draft.revision !== expectedRevision || current.draft_matches_active) {
+        throw new Error('草稿已更新或已生效，请刷新后重试。')
+      }
+      workspace.value = { ...current, draft: null, draft_matches_active: false }
+      mockState.workspace = cloneResume(workspace.value)
+      notice.value = '已取消草稿。'
+      return true
+    })
+  }
+
   async function confirmDraft(acknowledged: boolean, expectedRevision: number): Promise<boolean> {
     return runBusy('confirm', async () => {
       const current = workspace.value
@@ -271,6 +284,7 @@ export function useMockResumeWorkspace(): ResumeWorkspaceController {
     uploadResume,
     extractDraft,
     saveDraft,
+    discardDraft,
     confirmDraft,
     loadVersions,
     getVersion,

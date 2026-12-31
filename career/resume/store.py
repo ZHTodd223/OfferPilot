@@ -73,7 +73,7 @@ class StoredResumeVersion:
 
 @dataclass(frozen=True)
 class StoredResumeWorkspace:
-    record: ResumeRecord
+    record: ResumeRecord | None
     source_filename: str
     page_count: int
     source_digest: str
@@ -239,9 +239,11 @@ class ResumeStore:
         ).fetchone()
         if row is None:
             return None
-        record = ResumeRecord.model_validate_json(row["draft_json"])
-        record.revision = int(row["draft_revision"])
-        record.page_count = int(row["page_count"])
+        record = None
+        if row["draft_json"] != "null":
+            record = ResumeRecord.model_validate_json(row["draft_json"])
+            record.revision = int(row["draft_revision"])
+            record.page_count = int(row["page_count"])
         active_version = None
         active_id = row["active_version_id"]
         if active_id:
@@ -252,16 +254,18 @@ class ResumeStore:
                 active_version = _version_from_row(version_row)
         source_digest = row["source_digest"] or ""
         matches = bool(
-            active_version is not None
+            record is not None
+            and active_version is not None
             and resume_content_fingerprint(
                 record.draft_profile, record.draft_preferences, record.user_fields
             )
             == active_version.content_fingerprint
             and active_version.source_digest == source_digest
         )
-        record.confirmed = (
-            active_version.snapshot.model_copy(deep=True) if matches and active_version else None
-        )
+        if record is not None:
+            record.confirmed = (
+                active_version.snapshot.model_copy(deep=True) if matches and active_version else None
+            )
         count_row = connection.execute(
             "SELECT COUNT(*) AS count FROM resume_versions WHERE workspace_id = ?",
             (WORKSPACE_ID,),
@@ -334,6 +338,24 @@ class ResumeStore:
             stored = self._load_workspace(connection)
             if stored is None:
                 raise ResumePersistenceError("简历草稿保存失败。")
+            return stored
+
+    def discard_draft(self, expected_revision: int) -> StoredResumeWorkspace:
+        """清空草稿和 PDF，保留确认版本与递增的草稿修订号。"""
+        with self._lock, self._write_connection() as connection:
+            workspace = self._load_workspace(connection)
+            if workspace is None or workspace.record is None:
+                raise ResumeNotFoundError("当前没有可取消的简历草稿。")
+            if workspace.record.revision != expected_revision or workspace.draft_matches_active:
+                raise ResumeConflictError("简历草稿已更新或已生效，请刷新后重试。")
+            connection.execute(
+                "UPDATE resume_workspaces SET draft_json = 'null', draft_revision = ?, source_pdf = ?, "
+                "source_filename = '', page_count = 0, source_digest = '', updated_at = ? WHERE id = ?",
+                (expected_revision + 1, b"", _utc_now().isoformat(), WORKSPACE_ID),
+            )
+            stored = self._load_workspace(connection)
+            if stored is None:
+                raise ResumePersistenceError("简历草稿取消失败。")
             return stored
 
     def save_draft(self, record: ResumeRecord, *, expected_revision: int) -> StoredResumeWorkspace:
@@ -415,7 +437,7 @@ class ResumeStore:
         """原子确认并切换当前生效版本；内容未变时幂等返回现有版本。"""
         with self._lock, self._write_connection() as connection:
             workspace = self._load_workspace(connection)
-            if workspace is None:
+            if workspace is None or workspace.record is None:
                 raise ResumeNotFoundError("当前没有可确认的简历草稿。")
             if workspace.record.revision != expected_revision:
                 raise ResumeConflictError("简历草稿已更新，请刷新后重新核对并确认。")
@@ -510,6 +532,8 @@ class ResumeStore:
                 return None
             if expected_revision is not None and int(row["draft_revision"]) != expected_revision:
                 raise ResumeConflictError("简历草稿已更新，请刷新后再查看 PDF 原件。")
+            if not row["source_pdf"]:
+                return None
             return str(row["source_filename"]), bytes(row["source_pdf"])
 
 

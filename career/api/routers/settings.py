@@ -27,6 +27,7 @@ from career.settings.schemas import (
     MemorySave,
     OfferDaoCandidate,
     OfferDaoSave,
+    ProxySave,
 )
 from career.settings.service import SettingsService
 
@@ -171,6 +172,11 @@ def save_jobradar(payload: JobRadarSave, request: Request) -> dict:
 @router.post("/jobradar/test", summary="检测 Job Radar 本地目录与快照状态")
 def test_jobradar(payload: JobRadarCandidate, request: Request) -> dict:
     return _service(request).test_jobradar(payload)
+
+
+@router.put("/proxy", summary="保存出站 HTTP 代理配置（热更新）")
+def save_proxy(payload: ProxySave, request: Request) -> dict:
+    return _service(request).save_proxy(payload)
 
 
 @router.put("/embedding", summary="保存 Embedding 配置（热更新，向量索引隔离）")

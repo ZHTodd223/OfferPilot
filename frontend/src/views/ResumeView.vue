@@ -35,6 +35,7 @@ import ResumeEditor from '@/components/resume/ResumeEditor.vue'
 import ResumeEvidencePanel from '@/components/resume/ResumeEvidencePanel.vue'
 import UploadResumeDialog from '@/components/resume/UploadResumeDialog.vue'
 import ResumeConsentDialog from '@/components/resume/ResumeConsentDialog.vue'
+import ResumeSnapshotView from '@/components/resume/ResumeSnapshotView.vue'
 import ResumeConfirmDialog from '@/components/resume/ResumeConfirmDialog.vue'
 import ResumeHistoryDialog from '@/components/resume/ResumeHistoryDialog.vue'
 
@@ -51,6 +52,7 @@ const {
   uploadResume,
   extractDraft,
   saveDraft,
+  discardDraft,
   confirmDraft,
   loadVersions,
   getVersion,
@@ -111,6 +113,8 @@ async function saveEdit(): Promise<void> {
 
 // ---- 未保存修改离开保护 --------------------------------------------------
 const unsavedOpen = ref(false)
+const confirmationTitle = ref('有尚未保存的修改')
+const confirmationCancelLabel = ref('继续编辑')
 const unsavedMessage = ref('')
 const unsavedConfirmLabel = ref('放弃修改')
 let unsavedConfirmAction: (() => void) | null = null
@@ -127,7 +131,10 @@ function askUnsaved(
   confirmLabel: string,
   onConfirm: () => void,
   onCancel?: () => void,
+  labels = { title: '有尚未保存的修改', cancel: '继续编辑' },
 ): void {
+  confirmationTitle.value = labels.title
+  confirmationCancelLabel.value = labels.cancel
   unsavedMessage.value = message
   unsavedConfirmLabel.value = confirmLabel
   unsavedConfirmAction = onConfirm
@@ -315,6 +322,7 @@ async function selectEvidence(selection: EvidenceSelection): Promise<void> {
 
 // ---- 弹窗与动作 --------------------------------------------------------
 const uploadOpen = ref(false)
+const uploadProgress = ref<number | null>(0)
 const consentOpen = ref(false)
 const confirmOpen = ref(false)
 const historyOpen = ref(false)
@@ -337,7 +345,11 @@ function openUpload(): void {
   )
 }
 async function handleUpload(file: File): Promise<void> {
-  const ok = await uploadResume(file)
+  if (isBusy.value) return
+  uploadProgress.value = 0
+  const ok = await uploadResume(file, (percent) => {
+    uploadProgress.value = percent
+  })
   if (!ok) return
   uploadOpen.value = false
   resetDraftView()
@@ -357,6 +369,24 @@ async function handleExtractConfirm(): Promise<void> {
   const ok = await extractDraft(true)
   if (!ok) return
   consentOpen.value = false
+  resetDraftView()
+  syncForm()
+}
+
+function openDiscard(): void {
+  const current = draft.value
+  if (!current || isConfirmed.value || isBusy.value) return
+  const message = active.value
+    ? '取消后会清除当前草稿，已生效的简历和版本记录会保留。'
+    : '取消后会清除当前草稿和上传的 PDF。'
+  askUnsaved(message, '取消草稿', () => {
+    void handleDiscard(current.revision)
+  }, undefined, { title: '取消当前简历草稿？', cancel: '保留草稿' })
+}
+
+async function handleDiscard(revision: number): Promise<void> {
+  if (!await discardDraft(revision)) return
+  editing.value = false
   resetDraftView()
   syncForm()
 }
@@ -549,9 +579,12 @@ onBeforeUnmount(() => {
                 <p v-else>确认前请逐项核对信息与原文证据。确认仅代表你本人认可当前内容。</p>
               </div>
             </div>
-            <Button class="status-action" :disabled="isBusy || editing" @click="openConfirm">
-              <ShieldCheck :size="14" />确认并使用{{ active ? ` V${nextVersion}` : '' }}
-            </Button>
+            <div class="draft-actions">
+              <Button variant="outline" :disabled="isBusy" @click="openDiscard">取消草稿</Button>
+              <Button class="status-action" :disabled="isBusy || editing" @click="openConfirm">
+                <ShieldCheck :size="14" />确认并使用{{ active ? ` V${nextVersion}` : '' }}
+              </Button>
+            </div>
           </section>
         </template>
 
@@ -562,18 +595,25 @@ onBeforeUnmount(() => {
             <p>已读取 {{ draft.page_count }} 页原文并保存为草稿。点击后会先弹出明确授权；你同意后才会调用模型提取结构化信息，上传文件本身并不等于同意外发。</p>
             <p v-if="active" class="callout-sub">当前生效版本仍为 V{{ active.version_number }}；这份新简历草稿尚未生效。</p>
           </div>
-          <Button size="lg" :disabled="isBusy" @click="openConsent">
-            <LoaderCircle v-if="busyAction === 'extract'" :size="15" class="spin" />
-            <Sparkles v-else :size="15" />
-            {{ busyAction === 'extract' ? '正在提取…' : '授权并开始 AI 提取' }}
-          </Button>
+          <div class="draft-actions">
+            <Button variant="outline" size="lg" :disabled="isBusy" @click="openDiscard">取消草稿</Button>
+            <Button size="lg" :disabled="isBusy" @click="openConsent">
+              <LoaderCircle v-if="busyAction === 'extract'" :size="15" class="spin" />
+              <Sparkles v-else :size="15" />
+              {{ busyAction === 'extract' ? '正在提取…' : '授权并开始 AI 提取' }}
+            </Button>
+          </div>
         </section>
       </template>
+      <section v-else-if="active" class="surface-card active-snapshot" aria-label="当前生效简历">
+        <ResumeSnapshotView :snapshot="active.snapshot" />
+      </section>
     </template>
 
     <UploadResumeDialog
       :open="uploadOpen"
       :busy="busyAction === 'upload'"
+      :progress="uploadProgress"
       :error="error"
       :active="active"
       :has-unconfirmed-draft="Boolean(draft && !isConfirmed)"
@@ -615,12 +655,12 @@ onBeforeUnmount(() => {
           <div class="flex items-start gap-3">
             <span class="unsaved-icon"><CircleAlert :size="18" /></span>
             <div>
-              <DialogTitle class="m-0 text-[16px] font-semibold tracking-[-0.015em] text-[#242438]">有尚未保存的修改</DialogTitle>
+              <DialogTitle class="m-0 text-[16px] font-semibold tracking-[-0.015em] text-[#242438]">{{ confirmationTitle }}</DialogTitle>
               <DialogDescription class="mt-1 text-[11.5px] leading-relaxed text-[#73778e]">{{ unsavedMessage }}</DialogDescription>
             </div>
           </div>
           <div class="flex flex-wrap justify-end gap-2">
-            <Button variant="outline" size="sm" data-testid="resume-unsaved-cancel" @click="cancelUnsaved">继续编辑</Button>
+            <Button variant="outline" size="sm" data-testid="resume-unsaved-cancel" @click="cancelUnsaved">{{ confirmationCancelLabel }}</Button>
             <Button size="sm" data-testid="resume-unsaved-confirm" @click="confirmUnsaved">{{ unsavedConfirmLabel }}</Button>
           </div>
         </div>
@@ -749,6 +789,8 @@ onBeforeUnmount(() => {
 .status-copy strong { color: #3b406c; font-size: 12px; font-weight: 600; line-height: 1.55; }
 .is-pending .status-copy strong { color: #6d4e25; }
 .status-copy p { margin: 2px 0 0; color: #777b92; font-size: 10.5px; line-height: 1.6; }
+.active-snapshot { padding: 20px; }
+.draft-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .status-action { flex: 0 0 auto; }
 .spin { animation: resume-view-spin 850ms linear infinite; }
 @keyframes resume-view-spin { to { transform: rotate(360deg); } }
@@ -796,6 +838,8 @@ onBeforeUnmount(() => {
   .callout-copy h2 { font-size: 13px; }
   .status-copy { flex-basis: 100%; }
   .status-action { width: 100%; }
+  .draft-actions { width: 100%; }
+  .draft-actions > button { flex: 1 1 auto; width: auto; }
   .resume-status-bar { padding: 12px; }
 }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }

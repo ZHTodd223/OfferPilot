@@ -4,6 +4,11 @@
 """
 from datetime import datetime, timezone
 from pathlib import Path
+from time import perf_counter
+import logging
+from urllib.parse import urlsplit
+
+from openai import APITimeoutError
 
 from langchain_core.messages import BaseMessage, SystemMessage
 from langchain_core.prompts import ChatPromptTemplate
@@ -24,6 +29,8 @@ from career.schemas import (
 )
 from config import ROOT
 from model.factory import get_chat_model
+
+log = logging.getLogger("careerflow")
 
 MAX_RESUME_BYTES = 5 * 1024 * 1024
 MAX_RESUME_CHARS = 80_000
@@ -482,11 +489,22 @@ class ResumeService:
         if not record.cleaned_text.strip():
             raise ResumeExtractionError("没有可解析的简历文本，请重新读取文件。")
 
+        started = perf_counter()
         try:
-            model = self.model if self.model is not None else get_chat_model()
+            model = self.model if self.model is not None else get_chat_model(max_retries=0)
             structured_model = model.with_structured_output(ResumeExtraction)
             messages = build_extraction_messages(record.cleaned_text)
-            result = structured_model.invoke(messages)
+            if (
+                self.model is None
+                and getattr(model, "model_name", None) == "deepseek-flash"
+                and urlsplit(getattr(model, "openai_api_base", None) or "").hostname == "api.deepseek.com"
+            ):
+                result = structured_model.invoke(messages, extra_body={"thinking": {"type": "disabled"}})
+            else:
+                result = structured_model.invoke(messages)
+        except APITimeoutError as exc:
+            log.info("resume extraction timed out after %.2fs", perf_counter() - started)
+            raise ResumeExtractionError("模型响应超时，简历草稿已保留，可以重试。") from exc
         except Exception as exc:
             raise ResumeExtractionError(
                 "简历结构化提取失败：模型调用失败或输出不符合约定格式。"
@@ -498,7 +516,12 @@ class ResumeService:
                 "简历结构化提取失败：模型未返回有效的 ResumeExtraction 结构化结果。"
             )
 
+        model_finished = perf_counter()
         profile, preferences, issues = validate_extraction(result, record.cleaned_text)
+        log.info(
+            "resume extraction model=%.2fs evidence_validation=%.3fs",
+            model_finished - started, perf_counter() - model_finished,
+        )
         return record.model_copy(
             deep=True,
             update={

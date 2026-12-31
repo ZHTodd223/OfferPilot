@@ -51,6 +51,8 @@ const SOURCE_OPTIONS: { key: JobSourceKey; label: string }[] = [
   { key: "job_radar", label: "Job Radar" },
   { key: "offerdao", label: "OfferDao" },
 ];
+// Job Radar 官方快照只提供实习/校招/社招；其他类型不能由页面擅自映射。
+const RADAR_RECRUIT_TYPES: RecruitType[] = ["intern", "campus", "social"];
 
 const router = useRouter();
 const controller = useJobExploration();
@@ -74,6 +76,7 @@ const showAllWarnings = ref(false);
 const handoffBusy = ref(false);
 const verifyingIdentities = ref<Set<string>>(new Set());
 const prefillNotice = ref("");
+const recruitTypeNotice = ref("");
 let suppressFilterPersist = false;
 let searchSeq = 0;
 let matchSeq = 0;
@@ -95,6 +98,7 @@ function loadPersistedFilters() {
     if (saved.matchFilter && (saved.matchFilter === "all" || MATCH_CATEGORY_ORDER.includes(saved.matchFilter))) {
       matchFilter.value = saved.matchFilter;
     }
+    sanitizeRecruitTypesForRadar();
   } catch {
     // 忽略损坏的本地筛选缓存。
   }
@@ -125,6 +129,7 @@ onMounted(() => {
       cities: [...pendingPrefill.cities],
       recruit_types: [...pendingPrefill.recruit_types],
     };
+    sanitizeRecruitTypesForRadar();
     prefillNotice.value = "已填入求职复盘的岗位搜索建议；未自动发起搜索。请确认条件后手动点击“搜索岗位”。";
     void nextTick(() => {
       suppressFilterPersist = false;
@@ -242,6 +247,8 @@ async function validateCurrentMatch(): Promise<boolean> {
 async function handleSearch() {
   const seq = ++searchSeq;
   prefillNotice.value = "";
+  recruitTypeNotice.value = "";
+  sanitizeRecruitTypesForRadar();
   controller.clearFeedback();
   matchNotice.value = "";
   matchBatch.value = null;
@@ -385,6 +392,33 @@ function toggleArrayValue<T>(list: T[], value: T): T[] {
   return list.includes(value) ? list.filter((item) => item !== value) : [...list, value];
 }
 
+const radarSelected = computed(() => query.value.sources.includes("job_radar"));
+
+function isRecruitTypeDisabled(type: RecruitType): boolean {
+  return radarSelected.value && !RADAR_RECRUIT_TYPES.includes(type);
+}
+
+/** Job Radar 不支持的类型不能随查询发送；切换来源或载入旧筛选时移除并说明。 */
+function sanitizeRecruitTypesForRadar(): void {
+  if (!radarSelected.value) return;
+  const removed = query.value.recruit_types.filter((type) => !RADAR_RECRUIT_TYPES.includes(type));
+  if (!removed.length) return;
+  query.value.recruit_types = query.value.recruit_types.filter((type) => RADAR_RECRUIT_TYPES.includes(type));
+  recruitTypeNotice.value = `已移除 Job Radar 不支持的招聘类型：${removed.map((type) => RECRUIT_TYPE_LABELS[type]).join("、")}。如需查询这些类型，请取消勾选 Job Radar。`;
+}
+
+function toggleRecruitType(type: RecruitType): void {
+  if (isRecruitTypeDisabled(type)) return;
+  recruitTypeNotice.value = "";
+  query.value.recruit_types = toggleArrayValue(query.value.recruit_types, type);
+}
+
+function toggleSource(source: JobSourceKey): void {
+  recruitTypeNotice.value = "";
+  query.value.sources = toggleArrayValue(query.value.sources, source);
+  sanitizeRecruitTypesForRadar();
+}
+
 async function resolveAssistantSession(title: string): Promise<string | null> {
   if (controller.isMock) return "mock-session";
   try {
@@ -441,8 +475,8 @@ function cityButtonText() {
 </script>
 
 <template>
-  <div class="flex h-full min-h-0 flex-col bg-[#F6F7FB] px-4 pb-4 pt-3 lg:px-6">
-    <div class="mx-auto flex h-full min-h-0 w-full max-w-[1640px] flex-col gap-2.5">
+  <div class="min-h-0 flex-1 overflow-y-auto bg-[#F6F7FB]">
+    <div class="mx-auto flex h-full w-full max-w-[1640px] flex-col gap-2.5 px-4 pb-4 pt-3 lg:px-6">
       <!-- 搜索区域（移动端可折叠筛选） -->
       <section class="shrink-0 rounded-[14px] border border-[#E7E9F2] bg-white p-3.5 shadow-[0_2px_12px_rgba(35,36,70,0.04)]">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -479,31 +513,43 @@ function cityButtonText() {
         <div class="mt-2 hidden flex-wrap items-center gap-1.5 text-[11px] lg:flex">
           <span class="mr-1 text-[#8A8EA4]">招聘类型</span>
           <button v-for="type in RECRUIT_OPTIONS" :key="type" type="button"
-            class="rounded-[6px] border px-2 py-0.5 transition-colors"
+            class="rounded-[6px] border px-2 py-0.5 transition-colors disabled:cursor-not-allowed disabled:opacity-40"
             :class="query.recruit_types.includes(type) ? 'border-[#6366F1] bg-[#EEF0FF] text-[#4F46E5]' : 'border-[#E7E9F2] text-[#7A7F96]'"
-            @click="query.recruit_types = toggleArrayValue(query.recruit_types, type)">{{ RECRUIT_TYPE_LABELS[type] }}</button>
+            :disabled="isRecruitTypeDisabled(type)"
+            :title="isRecruitTypeDisabled(type) ? 'Job Radar 仅支持实习、校招、社招；如需查询全职/兼职，请先取消勾选 Job Radar' : ''"
+            @click="toggleRecruitType(type)">{{ RECRUIT_TYPE_LABELS[type] }}</button>
           <span class="mx-1 text-[#D8DCEC]">|</span>
           <span class="mr-1 text-[#8A8EA4]">数据来源</span>
           <button v-for="source in SOURCE_OPTIONS" :key="source.key" type="button"
             class="rounded-[6px] border px-2 py-0.5 transition-colors"
             :class="query.sources.includes(source.key) ? 'border-[#6366F1] bg-[#EEF0FF] text-[#4F46E5]' : 'border-[#E7E9F2] text-[#7A7F96]'"
-            @click="query.sources = toggleArrayValue(query.sources, source.key)">{{ source.label }}</button>
+            @click="toggleSource(source.key)">{{ source.label }}</button>
         </div>
 
         <div v-if="!filtersCollapsed" class="mt-2 space-y-2 lg:hidden">
           <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
             <span class="mr-1 text-[#8A8EA4]">招聘类型</span>
-            <button v-for="type in RECRUIT_OPTIONS" :key="type" type="button" class="rounded-[6px] border px-2 py-0.5"
+            <button v-for="type in RECRUIT_OPTIONS" :key="type" type="button" class="rounded-[6px] border px-2 py-0.5 disabled:cursor-not-allowed disabled:opacity-40"
               :class="query.recruit_types.includes(type) ? 'border-[#6366F1] bg-[#EEF0FF] text-[#4F46E5]' : 'border-[#E7E9F2] text-[#7A7F96]'"
-              @click="query.recruit_types = toggleArrayValue(query.recruit_types, type)">{{ RECRUIT_TYPE_LABELS[type] }}</button>
+              :disabled="isRecruitTypeDisabled(type)"
+              :title="isRecruitTypeDisabled(type) ? 'Job Radar 仅支持实习、校招、社招；如需查询全职/兼职，请先取消勾选 Job Radar' : ''"
+              @click="toggleRecruitType(type)">{{ RECRUIT_TYPE_LABELS[type] }}</button>
           </div>
           <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
             <span class="mr-1 text-[#8A8EA4]">数据来源</span>
             <button v-for="source in SOURCE_OPTIONS" :key="source.key" type="button" class="rounded-[6px] border px-2 py-0.5"
               :class="query.sources.includes(source.key) ? 'border-[#6366F1] bg-[#EEF0FF] text-[#4F46E5]' : 'border-[#E7E9F2] text-[#7A7F96]'"
-              @click="query.sources = toggleArrayValue(query.sources, source.key)">{{ source.label }}</button>
+              @click="toggleSource(source.key)">{{ source.label }}</button>
           </div>
         </div>
+
+        <p v-if="radarSelected" class="mt-1.5 text-[10px] leading-relaxed text-[#8A8EA4]">
+          Job Radar 仅支持实习、校招、社招；全职、兼职、其他需先取消勾选 Job Radar 后选择。
+        </p>
+        <p v-if="recruitTypeNotice" class="mt-2 flex items-start justify-between gap-2 rounded-[8px] border border-[#F3D9B1] bg-[#FFF8EC] px-2.5 py-1.5 text-[10px] leading-relaxed text-[#B26A16]" role="status">
+          <span>{{ recruitTypeNotice }}</span>
+          <button type="button" class="shrink-0 text-[#8A8EA4]" aria-label="关闭招聘类型提示" @click="recruitTypeNotice = ''">关闭</button>
+        </p>
 
         <div v-if="query.cities.length" class="mt-2 flex flex-wrap items-center gap-1.5">
           <span class="text-[10px] text-[#8A8EA4]">已选城市</span>
@@ -577,7 +623,7 @@ function cityButtonText() {
       </section>
 
       <!-- 左右分栏 -->
-      <div class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[14px] border border-[#E7E9F2] bg-white shadow-[0_2px_12px_rgba(35,36,70,0.04)]">
+      <div class="flex min-h-[460px] flex-1 flex-col overflow-hidden rounded-[14px] border border-[#E7E9F2] bg-white shadow-[0_2px_12px_rgba(35,36,70,0.04)] lg:min-h-[560px]">
         <div class="flex shrink-0 items-center justify-between border-b border-[#ECEEF6] px-3 py-1.5 lg:hidden">
           <div class="flex gap-1 rounded-[7px] bg-[#F4F5FA] p-0.5 text-[11px]">
             <button type="button" class="rounded-[5px] px-2.5 py-1" :class="mobilePane === 'list' ? 'bg-white text-[#4F46E5]' : 'text-[#7A7F96]'" @click="mobilePane = 'list'">岗位列表</button>

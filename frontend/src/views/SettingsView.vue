@@ -32,6 +32,7 @@ const sectionLabels: Record<SettingsGroup, string> = {
   embedding: 'Embedding',
   memory: '长期记忆',
   database: 'MySQL / 业务存储',
+  proxy: '网络代理',
 }
 
 const activeSection = ref<SettingsSectionKey>('ai')
@@ -52,7 +53,10 @@ function resetSection(section: SettingsSectionKey): void {
   } else if (section === 'knowledge') {
     controller.reset('embedding')
     controller.reset('memory')
-  } else controller.reset('database')
+  } else {
+    controller.reset('database')
+    controller.reset('proxy')
+  }
 }
 
 const unsavedOpen = ref(false)

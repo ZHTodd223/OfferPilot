@@ -15,11 +15,11 @@ import {
   type SettingsTransport,
 } from '@/types/settings'
 
-const GROUPS: SettingsGroup[] = ['ai', 'mail', 'offerdao', 'jobradar', 'embedding', 'memory', 'database']
+const GROUPS: SettingsGroup[] = ['ai', 'mail', 'offerdao', 'jobradar', 'embedding', 'memory', 'database', 'proxy']
 const transport: SettingsTransport = IS_MOCK_SETTINGS ? createMockSettingsTransport() : settingsApi
 
 function newGroupRecord<T>(factory: () => T): Record<SettingsGroup, T> {
-  return { ai: factory(), mail: factory(), offerdao: factory(), jobradar: factory(), embedding: factory(), memory: factory(), database: factory() }
+  return { ai: factory(), mail: factory(), offerdao: factory(), jobradar: factory(), embedding: factory(), memory: factory(), database: factory(), proxy: factory() }
 }
 
 function normUrl(value: string): string {
@@ -96,6 +96,13 @@ export function useSettingsWorkspace() {
         forms.database.password.trim() ||
         forms.database.clear_secret,
       ),
+      proxy: Boolean(
+        forms.proxy.enabled !== overview.proxy.saved.enabled ||
+        forms.proxy.no_proxy.trim() !== overview.proxy.saved.no_proxy ||
+        forms.proxy.http_proxy.trim() ||
+        forms.proxy.https_proxy.trim() ||
+        forms.proxy.clear_secret,
+      ),
     }
   })
 
@@ -106,7 +113,7 @@ export function useSettingsWorkspace() {
     if (section === 'mail') return dirtyFlags.value.mail
     if (section === 'sources') return dirtyFlags.value.offerdao || dirtyFlags.value.jobradar
     if (section === 'knowledge') return dirtyFlags.value.embedding || dirtyFlags.value.memory
-    return dirtyFlags.value.database
+    return dirtyFlags.value.database || dirtyFlags.value.proxy
   }
 
   function hydrateGroup(group: SettingsGroup): void {
@@ -153,6 +160,12 @@ export function useSettingsWorkspace() {
         forms.database.clear_secret = false
         forms.database.confirm_secret_reuse = false
         forms.database.acknowledge_no_migration = false
+      } else if (group === 'proxy') {
+        forms.proxy.enabled = overview.proxy.saved.enabled
+        forms.proxy.http_proxy = ''
+        forms.proxy.https_proxy = ''
+        forms.proxy.no_proxy = overview.proxy.saved.no_proxy
+        forms.proxy.clear_secret = false
       }
     } finally {
       hydrating = false
@@ -270,6 +283,13 @@ export function useSettingsWorkspace() {
         host: forms.database.host.trim(), port: parseIntPort(forms.database.port) ?? 0,
         database: forms.database.database.trim(), user: forms.database.user.trim(), password: forms.database.password.trim(),
         clear_secret: forms.database.clear_secret, confirm_secret_reuse: forms.database.confirm_secret_reuse,
+      }
+    }
+    if (group === 'proxy') {
+      return {
+        enabled: forms.proxy.enabled, http_proxy: forms.proxy.http_proxy.trim(),
+        https_proxy: forms.proxy.https_proxy.trim(), no_proxy: forms.proxy.no_proxy.trim(),
+        clear_secret: forms.proxy.clear_secret,
       }
     }
     return { long_term_memory_enabled: forms.memory.long_term_memory_enabled }

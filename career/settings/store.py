@@ -50,6 +50,12 @@ JOBRADAR_SETTINGS_FIELDS = {
 }
 OFFERDAO_SETTINGS_FIELDS = {"api_key": "offerdao_api_key"}
 MEMORY_SETTINGS_FIELDS = {"long_term_memory_enabled": "long_term_memory_enabled"}
+PROXY_SETTINGS_FIELDS = {
+    "enabled": "careerflow_proxy_enabled",
+    "http_proxy": "careerflow_proxy_http",
+    "https_proxy": "careerflow_proxy_https",
+    "no_proxy": "careerflow_proxy_no_proxy",
+}
 DATABASE_SETTINGS_FIELDS = {
     "storage_backend": "careerflow_storage_backend",
     "host": "careerflow_mysql_host",
@@ -68,6 +74,7 @@ SECTION_FIELDS: dict[str, tuple[str, ...]] = {
     "embedding": ("api_key", "base_url", "model_name"),
     "memory": ("long_term_memory_enabled",),
     "database": ("storage_backend", "host", "port", "database", "user", "password"),
+    "proxy": tuple(PROXY_SETTINGS_FIELDS),
 }
 
 
@@ -182,6 +189,7 @@ def persisted_settings_values() -> dict[str, Any]:
     overrides.update(_flatten_section(values, "jobradar", JOBRADAR_SETTINGS_FIELDS))
     overrides.update(_flatten_section(values, "memory", MEMORY_SETTINGS_FIELDS))
     overrides.update(_flatten_section(values, "database", DATABASE_SETTINGS_FIELDS))
+    overrides.update(_flatten_section(values, "proxy", PROXY_SETTINGS_FIELDS))
     return overrides
 
 
