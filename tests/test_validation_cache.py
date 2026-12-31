@@ -56,6 +56,7 @@ OPEN = {"state": "open", "link": "reachable", "reason": "source_open"}
 UNVERIFIED = {"state": "unknown", "link": "reachable", "reason": "unverified"}
 SKIPPED = {"state": "unknown", "link": "unchecked", "reason": "skipped"}
 PROBE_ERROR = {"state": "unknown", "link": "error", "reason": "probe_error"}
+SUSPECT = {"state": "suspect", "link": "broken", "reason": "http_404"}
 
 
 def make_job(
@@ -299,6 +300,46 @@ class ValidationCacheUnitTests(unittest.TestCase):
         assert leader is not None
         self.assertEqual(leader.finish(PROBE_ERROR, 60), PROBE_ERROR)
         self.assertEqual(cache.get(key), PROBE_ERROR)
+
+    def test_weak_evidence_never_overwrites_same_key_strong_state(self) -> None:
+        weak_results = (
+            UNVERIFIED,
+            PROBE_ERROR,
+            {"state": "unknown", "link": "restricted", "reason": "restricted"},
+            SUSPECT,
+            SKIPPED,
+        )
+        for strong in (OPEN, PAGE_CLOSED):
+            for weak in weak_results:
+                with self.subTest(strong=strong, weak=weak):
+                    cache = ValidationCache(capacity=2)
+                    key = make_key()
+                    cache.set(key, strong, 60)
+                    self.assertFalse(cache.set(key, weak, 60))
+                    self.assertEqual(cache.get(key), strong)
+
+    def test_superseded_flight_returns_latest_strong_state_to_callers(self) -> None:
+        for old_result, new_result in (
+            (PAGE_CLOSED, OPEN),
+            (OPEN, PAGE_CLOSED),
+        ):
+            with self.subTest(old_result=old_result, new_result=new_result):
+                cache = ValidationCache(capacity=2)
+                key = make_key()
+                _, old_leader = cache.acquire(key)
+                _, follower = cache.acquire(key)
+                _, new_leader = cache.acquire(
+                    key, ignore_cached=True, supersede=True
+                )
+                assert old_leader is not None
+                assert follower is not None
+                assert new_leader is not None
+                new_leader.finish(new_result, 60)
+                self.assertEqual(
+                    old_leader.finish(old_result, 60), new_result
+                )
+                self.assertEqual(follower.wait(timeout=1.0), new_result)
+                self.assertEqual(cache.get(key), new_result)
 
 
 class AvailabilityCacheIntegrationTests(unittest.TestCase):
@@ -1169,6 +1210,338 @@ class CrossMethodLatestEvidenceTests(unittest.TestCase):
                 self.assertEqual(before, OPEN)
                 self.assertEqual(after, expected_after)
                 self.assertEqual(assessed, expected_assessed)
+
+
+class WeakEvidencePreservationTests(unittest.TestCase):
+    """弱结果不得淘汰跨方法未过期强业务证据。"""
+
+    def setUp(self) -> None:
+        availability.clear_validation_cache()
+        self.env = clean_env(
+            {
+                "OFFERPILOT_JOB_CHECK": "online",
+                "OFFERPILOT_JOB_PLATFORM_ENABLED": "1",
+                "OFFERPILOT_JOB_BROWSER_ENABLED": "1",
+                "OFFERPILOT_JOB_HOSTS": HOST,
+            }
+        )
+        self.env.__enter__()
+
+    def tearDown(self) -> None:
+        self.env.__exit__(None, None, None)
+        availability.clear_validation_cache()
+
+    def test_weak_cross_method_results_keep_unexpired_strong_cache(self) -> None:
+        weak_results = (
+            UNVERIFIED,
+            PROBE_ERROR,
+            {"state": "unknown", "link": "restricted", "reason": "restricted"},
+            SKIPPED,
+            SUSPECT,
+        )
+        for strong in (OPEN, PAGE_CLOSED):
+            for weak in weak_results:
+                for status in (JobStatus.LISTED, JobStatus.CLOSED):
+                    for strong_method, weak_method in (
+                        (DETECTION_METHOD_PLATFORM, DETECTION_METHOD_BROWSER),
+                        (DETECTION_METHOD_BROWSER, DETECTION_METHOD_PLATFORM),
+                    ):
+                        with self.subTest(
+                            strong=strong,
+                            weak=weak,
+                            status=status,
+                            strong_method=strong_method,
+                        ):
+                            clock = FakeClock()
+                            cache = ValidationCache(capacity=20, clock=clock)
+                            job = make_job(
+                                source_job_id=(
+                                    f"weak-{strong['state']}-{weak['reason']}-"
+                                    f"{status.value}-{strong_method}"
+                                ),
+                                status=status,
+                            )
+                            strong_key = make_validation_cache_key(
+                                job, detection_method=strong_method
+                            )
+                            weak_key = make_validation_cache_key(
+                                job, detection_method=weak_method
+                            )
+                            cache.set(strong_key, strong, 60)
+                            clock.advance(1)
+                            cache.set(weak_key, weak, 60)
+                            with patch.object(
+                                availability,
+                                "get_validation_cache",
+                                return_value=cache,
+                            ):
+                                effective = availability.effective_availability(
+                                    job, today=TODAY
+                                )
+                                with patch.object(
+                                    availability,
+                                    "_run_probe_groups",
+                                    return_value={
+                                        DETECTION_METHOD_PLATFORM: {
+                                            job.identity: dict(UNVERIFIED)
+                                        },
+                                        DETECTION_METHOD_BROWSER: {
+                                            job.identity: dict(UNVERIFIED)
+                                        },
+                                    },
+                                ):
+                                    assessed = availability.assess_jobs(
+                                        [job], today=TODAY, online=True
+                                    )[job.identity]
+                            expected = (
+                                strong
+                                if status != JobStatus.CLOSED
+                                or strong["state"] == "open"
+                                else {
+                                    "state": "closed",
+                                    "link": "unchecked",
+                                    "reason": "source_closed",
+                                }
+                            )
+                            self.assertEqual(effective, expected)
+                            self.assertEqual(assessed, expected)
+                            self.assertEqual(cache.get(strong_key), strong)
+                            self.assertEqual(cache.get(weak_key), weak)
+
+    def test_weak_probe_result_through_assess_jobs_keeps_strong_other_method(self) -> None:
+        weak_results = (
+            UNVERIFIED,
+            PROBE_ERROR,
+            {"state": "unknown", "link": "restricted", "reason": "restricted"},
+            SUSPECT,
+            SKIPPED,
+        )
+        for strong in (OPEN, PAGE_CLOSED):
+            for weak in weak_results:
+                for strong_method in (
+                    DETECTION_METHOD_PLATFORM,
+                    DETECTION_METHOD_BROWSER,
+                ):
+                    with self.subTest(
+                        strong=strong,
+                        weak=weak,
+                        strong_method=strong_method,
+                    ):
+                        availability.clear_validation_cache()
+                        cache = availability.get_validation_cache()
+                        job = make_job(
+                            source_job_id=(
+                                f"probe-{strong['state']}-{weak['reason']}-"
+                                f"{strong_method}"
+                            )
+                        )
+                        strong_key = make_validation_cache_key(
+                            job, detection_method=strong_method
+                        )
+                        browser_key = make_validation_cache_key(
+                            job, detection_method=DETECTION_METHOD_BROWSER
+                        )
+                        cache.set(strong_key, strong, 60)
+                        execution: dict[str, dict[str, str]] = {}
+                        with patch.object(
+                            browser_probe,
+                            "probe_browser_jobs",
+                            return_value={job.identity: dict(weak)},
+                        ):
+                            assessed = availability.assess_jobs(
+                                [job],
+                                today=TODAY,
+                                online=True,
+                                detection_method=DETECTION_METHOD_BROWSER,
+                                force_refresh=True,
+                                execution_results=execution,
+                            )[job.identity]
+                        self.assertEqual(execution[job.identity], weak)
+                        self.assertEqual(assessed, strong)
+                        self.assertEqual(cache.get(strong_key), strong)
+                        if strong_method == DETECTION_METHOD_BROWSER:
+                            self.assertEqual(browser_key, strong_key)
+                        elif ttl_for_probe_result(weak) > 0:
+                            self.assertEqual(cache.get(browser_key), weak)
+                        else:
+                            self.assertIsNone(cache.get(browser_key))
+
+
+class ConcurrentLateEvidenceTests(unittest.TestCase):
+    """旧请求晚返回时，调用方结果与缓存都必须采用最新有效强证据。"""
+
+    HOTJOB_URL = (
+        "https://wecruit.hotjob.cn/SU6426c1e1bef57c1e26962897/"
+        "pb/posDetail.html?postId=6aa35481ded00b8cb69ba952"
+    )
+
+    def setUp(self) -> None:
+        availability.clear_validation_cache()
+        self.env = clean_env(
+            {
+                "OFFERPILOT_JOB_CHECK": "online",
+                "OFFERPILOT_JOB_PLATFORM_ENABLED": "1",
+                "OFFERPILOT_JOB_BROWSER_ENABLED": "1",
+                "OFFERPILOT_JOB_HOSTS": "wecruit.hotjob.cn",
+            }
+        )
+        self.env.__enter__()
+
+    def tearDown(self) -> None:
+        self.env.__exit__(None, None, None)
+        availability.clear_validation_cache()
+
+    def _run_race(
+        self,
+        *,
+        old_method: str,
+        old_result: dict[str, str],
+        new_method: str,
+        new_result: dict[str, str],
+    ) -> None:
+        job = make_job(
+            source_job_id=f"race-{old_method}-{new_method}",
+            source_url=self.HOTJOB_URL,
+        )
+        self.assertEqual(
+            [
+                item.identity
+                for item in platform_probe.supported_jobs([job])
+            ],
+            [job.identity],
+        )
+        started = threading.Event()
+        release = threading.Event()
+        results: dict[str, dict[str, str]] = {}
+        executions: dict[str, dict[str, dict[str, str]]] = {}
+        errors: list[Exception] = []
+
+        def platform_probe_jobs(jobs, *, budget_s):
+            if old_method == DETECTION_METHOD_PLATFORM:
+                started.set()
+                if not release.wait(5):
+                    raise RuntimeError("platform release timeout")
+            value = (
+                old_result
+                if old_method == DETECTION_METHOD_PLATFORM
+                else new_result
+            )
+            return {job.identity: dict(value)}
+
+        def browser_probe_jobs(jobs, *, budget_s):
+            if old_method == DETECTION_METHOD_BROWSER:
+                started.set()
+                if not release.wait(5):
+                    raise RuntimeError("browser release timeout")
+            value = (
+                old_result
+                if old_method == DETECTION_METHOD_BROWSER
+                else new_result
+            )
+            return {job.identity: dict(value)}
+
+        def worker(name: str, method: str) -> None:
+            execution: dict[str, dict[str, str]] = {}
+            try:
+                detection = (
+                    DETECTION_METHOD_BROWSER
+                    if method == DETECTION_METHOD_BROWSER
+                    else DETECTION_METHOD_STATIC_HTTP
+                )
+                result = availability.assess_jobs(
+                    [job],
+                    today=TODAY,
+                    online=True,
+                    detection_method=detection,
+                    execution_results=execution,
+                )[job.identity]
+                results[name] = result
+                executions[name] = execution
+            except Exception as error:  # noqa: BLE001
+                errors.append(error)
+
+        old_thread = threading.Thread(
+            target=worker, args=("old", old_method)
+        )
+        follower_thread = threading.Thread(
+            target=worker, args=("follower", old_method)
+        )
+        new_thread = threading.Thread(
+            target=worker, args=("new", new_method)
+        )
+        try:
+            with patch.object(
+                availability, "PROBE_BUDGET_SECONDS", 5.0
+            ), patch.object(
+                platform_probe,
+                "probe_platform_jobs",
+                side_effect=platform_probe_jobs,
+            ), patch.object(
+                browser_probe,
+                "probe_browser_jobs",
+                side_effect=browser_probe_jobs,
+            ):
+                old_thread.start()
+                self.assertTrue(started.wait(5))
+                follower_thread.start()
+                time.sleep(0.15)
+                self.assertTrue(follower_thread.is_alive())
+                new_thread.start()
+                new_thread.join(5)
+                self.assertFalse(new_thread.is_alive())
+                release.set()
+                old_thread.join(5)
+                follower_thread.join(5)
+                self.assertFalse(old_thread.is_alive())
+                self.assertFalse(follower_thread.is_alive())
+        finally:
+            release.set()
+            old_thread.join(5)
+            follower_thread.join(5)
+            new_thread.join(5)
+        self.assertEqual(errors, [])
+        self.assertEqual(results["old"], new_result)
+        self.assertEqual(results["new"], new_result)
+        self.assertEqual(results["follower"], new_result)
+        self.assertEqual(executions["old"][job.identity], old_result)
+        self.assertEqual(executions["new"][job.identity], new_result)
+        self.assertIn(job.identity, executions["follower"])
+        cache = availability.get_validation_cache()
+        self.assertEqual(
+            cache.get(
+                make_validation_cache_key(
+                    job, detection_method=new_method
+                )
+            ),
+            new_result,
+        )
+        self.assertIsNone(
+            cache.get(
+                make_validation_cache_key(
+                    job, detection_method=old_method
+                )
+            )
+        )
+        self.assertEqual(
+            availability.effective_availability(job, today=TODAY),
+            new_result,
+        )
+
+    def test_old_platform_open_late_after_browser_closed(self) -> None:
+        self._run_race(
+            old_method=DETECTION_METHOD_PLATFORM,
+            old_result=OPEN,
+            new_method=DETECTION_METHOD_BROWSER,
+            new_result=PAGE_CLOSED,
+        )
+
+    def test_old_browser_closed_late_after_platform_open(self) -> None:
+        self._run_race(
+            old_method=DETECTION_METHOD_BROWSER,
+            old_result=PAGE_CLOSED,
+            new_method=DETECTION_METHOD_PLATFORM,
+            new_result=OPEN,
+        )
 
 
 class UnifiedConfigTests(unittest.TestCase):

@@ -309,33 +309,42 @@ def _finish_cache_token(token: FlightToken, result: dict[str, str]) -> dict[str,
 
 def _read_cached(
     cache: ValidationCache, job: Job, method: str
-) -> tuple[str, dict[str, str] | None, float]:
+) -> tuple[str, dict[str, str] | None, tuple[float, int]]:
+    order_getter = getattr(cache, "get_with_order", None)
     getter = getattr(cache, "get_with_time", None)
     fallback = getattr(cache, "get", None)
-    if not callable(getter) and not callable(fallback):
-        return "missing", None, 0.0
+    if not any(callable(item) for item in (order_getter, getter, fallback)):
+        return "missing", None, (0.0, 0)
     try:
         key = make_validation_cache_key(job, detection_method=method)
-        if callable(getter):
+        if callable(order_getter):
+            record = order_getter(key)
+            cached = record[0] if record is not None else None
+            stored_at = (
+                (record[1], record[2]) if record is not None else (0.0, 0)
+            )
+        elif callable(getter):
             record = getter(key)
             cached = record[0] if record is not None else None
-            stored_at = record[1] if record is not None else 0.0
+            stored_at = (
+                (record[1], 0) if record is not None else (0.0, 0)
+            )
         else:
             cached = fallback(key)
-            stored_at = 0.0
+            stored_at = (0.0, 0)
     except Exception as error:  # noqa: BLE001 - 缓存异常降级为真实探测
         logger.warning("job_availability_cache_failed category=%s", type(error).__name__)
-        return "error", None, 0.0
+        return "error", None, (0.0, 0)
     if cached is None:
-        return "missing", None, 0.0
+        return "missing", None, (0.0, 0)
     accepted = _valid_probe_result(cached)
     if accepted is None:
         try:
             cache.discard(key)
         except Exception:  # noqa: BLE001 - 丢弃损坏缓存失败不影响探测
             pass
-        return "missing", None, 0.0
-    return "ok", accepted, float(stored_at)
+        return "missing", None, (0.0, 0)
+    return "ok", accepted, stored_at
 
 
 def _best_cached(
@@ -346,9 +355,9 @@ def _best_cached(
     allowed_states: frozenset[str] | None = None,
     conclusive: bool = True,
 ) -> tuple[str, dict[str, str] | None]:
-    """跨检测方法按写入时间选最新结果，不再用 CLOSED > OPEN 的固定等级。"""
+    """跨检测方法按 flight 启动时间与递增版本选最新结果。"""
     best: dict[str, str] | None = None
-    best_stored_at = -1.0
+    best_order = (-1.0, -1)
     for method in methods:
         status, accepted, stored_at = _read_cached(cache, job, method)
         if status == "error":
@@ -359,9 +368,9 @@ def _best_cached(
             continue
         if conclusive and not is_conclusive_probe_result(accepted):
             continue
-        if best is None or stored_at >= best_stored_at:
+        if best is None or stored_at >= best_order:
             best = accepted
-            best_stored_at = stored_at
+            best_order = stored_at
     return "ok", best
 
 

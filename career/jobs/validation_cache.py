@@ -245,6 +245,18 @@ class ValidationCache:
                 return None
             return dict(entry.value), entry.stored_at
 
+    def get_with_order(
+        self, key: ValidationCacheKey
+    ) -> tuple[dict[str, str], float, int] | None:
+        """返回缓存值、flight 启动时间与递增版本，供跨方法排序。"""
+        if not self.enabled:
+            return None
+        with self._lock:
+            entry = self._get_entry_locked(key)
+            if entry is None:
+                return None
+            return dict(entry.value), entry.stored_at, entry.version
+
     def set(
         self,
         key: ValidationCacheKey,
@@ -252,25 +264,30 @@ class ValidationCache:
         ttl_seconds: float,
         *,
         stored_at: float | None = None,
-    ) -> None:
+        version: int | None = None,
+    ) -> bool:
         if not self.enabled:
-            return
+            return False
         if not isinstance(value, Mapping):
-            return
+            return False
         if (
             not isinstance(ttl_seconds, (int, float))
             or isinstance(ttl_seconds, bool)
             or not math.isfinite(float(ttl_seconds))
             or ttl_seconds <= 0
         ):
-            return
+            return False
         stored = dict(value)
         with self._lock:
-            self._set_locked(
+            return self._set_locked(
                 key,
                 stored,
                 float(ttl_seconds),
-                version=self._next_version_locked(),
+                version=(
+                    self._next_version_locked()
+                    if version is None
+                    else version
+                ),
                 stored_at=stored_at,
             )
 
@@ -282,15 +299,28 @@ class ValidationCache:
         *,
         version: int,
         stored_at: float | None = None,
-    ) -> None:
+    ) -> bool:
         if ttl_seconds <= 0:
-            return
+            return False
         now = self._clock()
         stored_at_value = now if stored_at is None else stored_at
         self._purge_expired_locked(now)
-        if self._is_superseded_locked(key, value, stored_at_value):
-            return
-        self._purge_superseded_locked(key, stored_at_value)
+        existing = self._entries.get(key)
+        if (
+            existing is not None
+            and self._is_strong_business_result(existing.value)
+            and not self._is_strong_business_result(value)
+        ):
+            # 弱证据不得覆盖同键仍在有效期内的 OPEN/CLOSED 强业务结论。
+            return False
+        if self._is_superseded_locked(
+            key, value, stored_at_value, version
+        ):
+            return False
+        if self._is_strong_business_result(value):
+            self._purge_superseded_locked(
+                key, stored_at_value, version
+            )
         if len(self._entries) >= self._capacity:
             self._purge_expired_locked(now)
         if key in self._entries:
@@ -303,6 +333,7 @@ class ValidationCache:
         )
         while len(self._entries) > self._capacity:
             self._entries.popitem(last=False)
+        return True
 
     def discard(self, key: ValidationCacheKey) -> None:
         with self._lock:
@@ -367,6 +398,7 @@ class ValidationCache:
         key: ValidationCacheKey,
         value: Mapping[str, str],
         stored_at: float,
+        version: int,
     ) -> bool:
         """较早启动的请求晚返回时，不能写入已被更新强证据取代的结果。"""
         if not self._is_strong_business_result(value):
@@ -376,12 +408,18 @@ class ValidationCache:
                 continue
             if not self._is_strong_business_result(entry.value):
                 continue
-            if entry.stored_at > stored_at:
+            if (entry.stored_at, entry.version) > (
+                stored_at,
+                version,
+            ):
                 return True
         return False
 
     def _purge_superseded_locked(
-        self, key: ValidationCacheKey, stored_at: float
+        self,
+        key: ValidationCacheKey,
+        stored_at: float,
+        version: int,
     ) -> None:
         """新强业务结论淘汰同岗位跨方法的旧强证据，保留方法键与 TTL。"""
         superseded = [
@@ -390,10 +428,27 @@ class ValidationCache:
             if other_key != key
             and self._same_job_key(key, other_key)
             and self._is_strong_business_result(entry.value)
-            and entry.stored_at <= stored_at
+            and (entry.stored_at, entry.version)
+            <= (stored_at, version)
         ]
         for other_key in superseded:
             del self._entries[other_key]
+
+    def _latest_strong_result_locked(
+        self, key: ValidationCacheKey
+    ) -> dict[str, str] | None:
+        self._purge_expired_locked(self._clock())
+        latest: dict[str, str] | None = None
+        latest_order = (-1.0, -1)
+        for other_key, entry in self._entries.items():
+            if not self._same_job_key(key, other_key):
+                continue
+            if not self._is_strong_business_result(entry.value):
+                continue
+            if (entry.stored_at, entry.version) > latest_order:
+                latest = dict(entry.value)
+                latest_order = (entry.stored_at, entry.version)
+        return latest
 
     def _finish(
         self,
@@ -405,7 +460,12 @@ class ValidationCache:
         with self._lock:
             result = dict(value) if isinstance(value, Mapping) else None
             if self._inflight.get(key) is not flight:
-                # 被强制刷新取代或已完成：只唤醒等待者，绝不回写旧结果。
+                # 被强制刷新取代或已完成：绝不回写旧结果，也不能向调用方
+                # 返回已被更新强证据推翻的业务状态。
+                if result is not None:
+                    latest = self._latest_strong_result_locked(key)
+                    if latest is not None:
+                        result = latest
                 if not flight.event.is_set():
                     flight.result = result
                     flight.event.set()
@@ -422,22 +482,32 @@ class ValidationCache:
                 store = False
             else:
                 store = result is not None
-            flight.result = result
             self._inflight.pop(key, None)
+            stored = False
+            store_failed = False
             try:
                 if result is not None and store:
-                    self.set(
+                    stored = self.set(
                         key,
                         result,
                         ttl_seconds,
                         stored_at=flight.started_at,
+                        version=flight.version,
                     )
             except Exception as error:  # noqa: BLE001 - 缓存写入失败不能影响验证结果
+                store_failed = True
                 logger.warning(
                     "validation_cache_store_failed category=%s", type(error).__name__
                 )
-            finally:
-                flight.event.set()
+            if result is not None and not store_failed:
+                if not (
+                    self._is_strong_business_result(result) and stored
+                ):
+                    latest = self._latest_strong_result_locked(key)
+                    if latest is not None:
+                        result = latest
+            flight.result = result
+            flight.event.set()
             return dict(result) if result is not None else None
 
     def _abort(self, key: ValidationCacheKey, flight: _Flight) -> None:
