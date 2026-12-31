@@ -269,6 +269,7 @@ class ApiDocsAndHealthTests(ApiTestBase):
             "/api/jobs/import/extract": {"post"},
             "/api/jobs/import/local-draft": {"post"},
             "/api/jobs/import/confirm": {"post"},
+            "/api/jobs/availability/browser": {"post"},
             "/api/schedule/workspace": {"get"},
             "/api/schedule/items": {"post"},
             "/api/schedule/items/{item_id}": {"delete", "patch"},
@@ -337,6 +338,7 @@ class ApiDocsAndHealthTests(ApiTestBase):
             "ResumeDraftUpdateRequest",
             "ResumeExtractRequest",
             "ResumeConfirmRequest",
+            "JobBrowserVerificationResponse",
         ):
             self.assertIn(name, schemas)
         serialized = str(schema)

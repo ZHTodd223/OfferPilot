@@ -12,9 +12,11 @@
 全部使用合成数据：公司名带「合成」，岗位 ID 带 ``synthetic``，
 URL 使用 ``example.invalid``。不联网、不调用真实模型。
 """
+import os
 import unittest
 from datetime import date, datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
@@ -395,7 +397,43 @@ class MatchJobsToolTests(ToolTestBase):
         return self.state
 
     def test_matches_jobs_found_by_search(self):
-        """查询后的岗位能被匹配工具按 identity 正确读取。"""
+        """查询后的岗位能被匹配工具按 identity 正确读取（默认 local 模式）。"""
+        self.grant_consent()
+        search_tool = make_search_jobs_tool(
+            JobService({"job_radar": FakeJobProvider("job_radar", ok_result("job_radar", [
+                make_job(source="job_radar", source_job_id="r1"),
+                make_job(
+                    source="job_radar",
+                    source_job_id="r2",
+                    title="合成前端实习生",
+                    cities=["成都"],
+                    deadline=date(2027, 1, 1),
+                ),
+            ]))}),
+            store=self.store,
+            as_of=lambda: AS_OF,
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OFFERPILOT_JOB_CHECK", None)
+            search = self.invoke(search_tool, {})
+            identities = [item["identity"] for item in search["data"]["jobs"]]
+
+            result = self.invoke(self.tool, {"job_identities": identities})
+
+        self.assertEqual(result["status"], ToolStatus.OK.value)
+        self.assertEqual(result["data"]["matched_count"], 2)
+        by_identity = {item["identity"]: item for item in result["data"]["matches"]}
+        self.assertTrue(by_identity["job_radar:r1"]["hard_pass"])
+        # 截止日期未到（固定参照日 2026-12-16）→ 未发现硬条件不符；偏好不符单独记录。
+        r2 = by_identity["job_radar:r2"]
+        self.assertTrue(r2["hard_pass"])
+        self.assertTrue(
+            any(item["kind"] == "city" for item in r2["preference_mismatches"])
+        )
+        self.assertEqual(result["data"]["hard_fail_count"], 0)
+
+    def test_default_local_mode_skips_expired_job(self):
+        """默认 local 模式按固定参照日排除已过期岗位，但不丢弃会话岗位。"""
         self.grant_consent()
         search_tool = make_search_jobs_tool(
             JobService({"job_radar": FakeJobProvider("job_radar", ok_result("job_radar", [
@@ -409,17 +447,58 @@ class MatchJobsToolTests(ToolTestBase):
                 ),
             ]))}),
             store=self.store,
+            as_of=lambda: AS_OF,
         )
-        search = self.invoke(search_tool, {})
-        identities = [item["identity"] for item in search["data"]["jobs"]]
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OFFERPILOT_JOB_CHECK", None)
+            search = self.invoke(search_tool, {})
+            identities = [item["identity"] for item in search["data"]["jobs"]]
 
-        result = self.invoke(self.tool, {"job_identities": identities})
+            result = self.invoke(self.tool, {"job_identities": identities})
+
+        self.assertEqual(result["status"], ToolStatus.OK.value)
+        self.assertEqual(result["data"]["requested_count"], 2)
+        self.assertEqual(result["data"]["matched_count"], 1)
+        self.assertEqual(result["data"]["skipped_count"], 1)
+        self.assertEqual(
+            result["data"]["skipped_jobs"],
+            [{"identity": "job_radar:r2", "state": "expired", "reason": "deadline_passed"}],
+        )
+        self.assertEqual(
+            [item["identity"] for item in result["data"]["matches"]], ["job_radar:r1"]
+        )
+        self.assertEqual(result["data"]["hard_fail_count"], 0)
+        # 搜索仍保留岗位；跳过只影响本次匹配。
+        self.assertIsNotNone(self.state.job("job_radar:r2"))
+
+    def test_off_mode_keeps_expired_job_hard_fail_behavior(self):
+        """off 模式保持原有业务：过期岗位进入匹配并按截止日期判为明确不符合。"""
+        self.grant_consent()
+        search_tool = make_search_jobs_tool(
+            JobService({"job_radar": FakeJobProvider("job_radar", ok_result("job_radar", [
+                make_job(source="job_radar", source_job_id="r1"),
+                make_job(
+                    source="job_radar",
+                    source_job_id="r2",
+                    title="合成前端实习生",
+                    cities=["成都"],
+                    deadline=date(2026, 1, 1),
+                ),
+            ]))}),
+            store=self.store,
+            as_of=lambda: AS_OF,
+        )
+        with patch.dict(os.environ, {"OFFERPILOT_JOB_CHECK": "off"}, clear=False):
+            search = self.invoke(search_tool, {})
+            identities = [item["identity"] for item in search["data"]["jobs"]]
+
+            result = self.invoke(self.tool, {"job_identities": identities})
 
         self.assertEqual(result["status"], ToolStatus.OK.value)
         self.assertEqual(result["data"]["matched_count"], 2)
+        self.assertNotIn("skipped_count", result["data"])
         by_identity = {item["identity"]: item for item in result["data"]["matches"]}
         self.assertTrue(by_identity["job_radar:r1"]["hard_pass"])
-        # 截止日期已过 → 明确不符合，且偏好不符单独记录。
         expired = by_identity["job_radar:r2"]
         self.assertFalse(expired["hard_pass"])
         deadline_item = next(

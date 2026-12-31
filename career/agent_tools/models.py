@@ -48,6 +48,7 @@ class ToolReason(StrEnum):
     ALL_SOURCES_UNAVAILABLE = "all_sources_unavailable"
     PARTIAL_SOURCE_FAILURE = "partial_source_failure"
     NO_MATCHING_JOBS = "no_matching_jobs"
+    JOB_UNAVAILABLE = "job_unavailable"
     EXPLANATION_FAILED = "explanation_failed"
     EXPLANATION_NOT_REQUESTED = "explanation_not_requested"
 

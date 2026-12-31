@@ -24,7 +24,9 @@ import { useJobExploration } from "@/composables/useJobExploration";
 import { assistantApi } from "@/services/assistantApi";
 import { jobIdentity } from "@/services/jobsApi";
 import {
+  availabilityMeta,
   formatDateTime,
+  isAvailabilityClosed,
   MATCH_CATEGORY_META,
   MATCH_CATEGORY_ORDER,
   matchCounts,
@@ -70,6 +72,7 @@ const matchNotice = ref("");
 const mobilePane = ref<"list" | "detail">("list");
 const showAllWarnings = ref(false);
 const handoffBusy = ref(false);
+const verifyingIdentities = ref<Set<string>>(new Set());
 const prefillNotice = ref("");
 let suppressFilterPersist = false;
 let searchSeq = 0;
@@ -155,10 +158,39 @@ function reusableMatch(item: JobItem): JobMatchItem | null {
   return match;
 }
 
+const excludedByRef = computed(() => {
+  const map = new Map<string, NonNullable<MatchBatchResponse["excluded"]>[number]>();
+  if (matchBatch.value?.is_current) {
+    for (const excluded of matchBatch.value.excluded ?? []) {
+      map.set(`${excluded.job_identity}:${excluded.snapshot_hash}`, excluded);
+    }
+  }
+  return map;
+});
+
 const itemsWithMatch = computed<JobItem[]>(() => baseItems.value.map((item) => {
   const match = reusableMatch(item);
-  if (!match) return item;
-  return { ...item, match_category: match.category, match_label: match.label, risk_flags: match.risk_flags };
+  if (match) {
+    return {
+      ...item,
+      match_category: match.category,
+      match_label: match.label,
+      risk_flags: match.risk_flags,
+      availability_state: match.item.availability_state ?? item.availability_state ?? null,
+      availability_reason: match.item.availability_reason ?? item.availability_reason ?? null,
+      availability_link: match.item.availability_link ?? item.availability_link ?? null,
+    };
+  }
+  const excluded = excludedByRef.value.get(`${jobIdentity(item)}:${item.snapshot_hash}`);
+  if (excluded) {
+    return {
+      ...item,
+      availability_state: excluded.state,
+      availability_reason: excluded.reason,
+      availability_link: excluded.link ?? item.availability_link ?? null,
+    };
+  }
+  return item;
 }));
 
 const priorityOrder = computed(() => matchBatch.value?.is_current ? matchBatch.value.matches.map((m) => jobIdentity(m.item)) : undefined);
@@ -173,6 +205,7 @@ const selectedItem = computed(() => filteredItems.value.find((item) => jobIdenti
 const selectedMatch = computed<JobMatchItem | null>(() => selectedItem.value ? reusableMatch(selectedItem.value) : null);
 const visibleCities = computed(() => showAllCities.value ? query.value.cities : query.value.cities.slice(0, 6));
 const warnings = computed(() => controller.searchResult?.warnings ?? []);
+const batchWarnings = computed(() => matchBatch.value?.is_current ? (matchBatch.value.warnings ?? []) : []);
 const trustedScopeCount = computed(() => itemsWithMatch.value.filter((item) => item.trusted).length);
 
 const scopeMatchNotice = computed(() => {
@@ -255,7 +288,69 @@ async function handleToggleFavorite(item: JobItem) {
   if (tab.value === "favorites") await refreshFavorites();
 }
 
+function setVerifying(identity: string, active: boolean) {
+  const next = new Set(verifyingIdentities.value);
+  if (active) next.add(identity); else next.delete(identity);
+  verifyingIdentities.value = next;
+}
+
+function applyVerification(item: JobItem) {
+  const identity = jobIdentity(item);
+  const patch = {
+    availability_state: item.availability_state,
+    availability_reason: item.availability_reason,
+    availability_link: item.availability_link,
+    source_message: item.source_message,
+  };
+  const jobs = controller.searchResult?.jobs;
+  if (jobs) {
+    const index = jobs.findIndex((entry) => jobIdentity(entry) === identity && entry.snapshot_hash === item.snapshot_hash);
+    if (index >= 0) jobs[index] = { ...jobs[index], ...patch };
+  }
+  const favoriteIndex = favorites.value.findIndex(
+    (entry) => jobIdentity(entry) === identity && entry.snapshot_hash === item.snapshot_hash,
+  );
+  if (favoriteIndex >= 0) favorites.value[favoriteIndex] = { ...favorites.value[favoriteIndex], ...patch };
+}
+
+async function handleBrowserVerify() {
+  const item = selectedItem.value;
+  if (!item || controller.matching) return;
+  const identity = jobIdentity(item);
+  if (verifyingIdentities.value.has(identity)) return;
+  setVerifying(identity, true);
+  controller.clearFeedback();
+  try {
+    const response = await controller.verifyJobBrowser(item);
+    if (!response) {
+      // 验证失败属于发起时的岗位；用户已切换详情时不沿用全局错误提示。
+      if (selectedIdentity.value !== identity) controller.clearFeedback();
+      return;
+    }
+    if (!response.updated) {
+      if (selectedIdentity.value === identity) {
+        controller.notice = response.message;
+      } else {
+        controller.clearFeedback();
+      }
+      return;
+    }
+    applyVerification(response.item);
+    // 可用性变化会影响批量匹配的排除范围，旧批次不能继续展示为当前结论。
+    ++matchSeq;
+    if (matchBatch.value?.is_current) {
+      matchBatch.value = null;
+      matchFilter.value = "all";
+      matchNotice.value = "岗位状态已更新，旧匹配结果已失效，请重新执行批量匹配。";
+    }
+    if (selectedIdentity.value !== identity) controller.clearFeedback();
+  } finally {
+    setVerifying(identity, false);
+  }
+}
+
 async function handleMatch() {
+  if (controller.matching || verifyingIdentities.value.size > 0) return;
   const seq = ++matchSeq;
   matchNotice.value = "";
   const valid = await validateCurrentMatch();
@@ -306,6 +401,10 @@ async function handoffToAssistant(purpose: "analysis" | "materials") {
   if (!item || handoffBusy.value) return;
   if (!item.trusted || !item.snapshot_hash) {
     controller.error = "该岗位缺少可信来源记录，请重新搜索或人工核验导入后再交接。";
+    return;
+  }
+  if (isAvailabilityClosed(item)) {
+    controller.error = "该岗位已关闭或超过截止日期，不能发起 AI 深度分析或准备投递材料；仍可查看详情与保留收藏记录。";
     return;
   }
   handoffBusy.value = true;
@@ -436,12 +535,13 @@ function cityButtonText() {
             </template>
             <span v-else class="text-[#B26A16]">未确认简历，请前往 <RouterLink to="/resume" class="text-[#6366F1] hover:underline">我的简历</RouterLink></span>
           </div>
-          <Button size="sm" class="!h-7 !bg-[#6366F1] !text-[11px] hover:!bg-[#5558E3]" :disabled="controller.matching || !trustedScopeCount" @click="handleMatch">
+          <Button size="sm" class="!h-7 !bg-[#6366F1] !text-[11px] hover:!bg-[#5558E3]" :disabled="controller.matching || verifyingIdentities.size > 0 || !trustedScopeCount" @click="handleMatch">
             <RefreshCw :size="11" class="mr-1" />{{ controller.matching ? "匹配中..." : matchBatch ? "重新匹配" : "批量匹配" }}
           </Button>
         </div>
 
         <p v-if="scopeMatchNotice" class="mt-1.5 truncate text-[10px] text-[#16855A]" :title="scopeMatchNotice">{{ scopeMatchNotice }}</p>
+        <p v-for="(warning, index) in batchWarnings" :key="index" class="mt-1.5 text-[10px] text-[#B26A16]" data-testid="jobs-match-warning">{{ warning }}</p>
         <p v-if="matchNotice" class="mt-1.5 text-[10px] text-[#C53B3B]">{{ matchNotice }}</p>
         <p v-if="controller.error" class="mt-1.5 text-[10px] text-[#C53B3B]">{{ controller.error }}</p>
         <p v-if="controller.notice" class="mt-1.5 text-[10px] text-[#16855A]">{{ controller.notice }}</p>
@@ -515,6 +615,9 @@ function cityButtonText() {
               <div class="mt-1 flex flex-wrap gap-1">
                 <span v-for="skill in item.skill_tags.slice(0, 3)" :key="skill" class="rounded-[5px] bg-[#F1F2F8] px-1.5 py-0.5 text-[10px] text-[#6B7088]">{{ skill }}</span>
               </div>
+              <div v-if="availabilityMeta(item)" class="mt-1">
+                <span class="inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium" :class="availabilityMeta(item)?.className" data-testid="job-availability-badge">{{ availabilityMeta(item)?.label }}</span>
+              </div>
               <div class="mt-1.5 flex flex-wrap items-center justify-between gap-1 text-[10px] text-[#8A8EA4]">
                 <span>{{ item.source_label }} · {{ item.origin === "manual_import" ? "手动导入" : item.snapshot_kind === "historical_snapshot" ? "历史快照" : "实时搜索" }}</span>
                 <span class="rounded-full border px-1.5 py-0.5 font-medium" :class="MATCH_CATEGORY_META[item.match_category].className">{{ MATCH_CATEGORY_META[item.match_category].label }}</span>
@@ -529,10 +632,13 @@ function cityButtonText() {
               :match="selectedMatch"
               :favorite="selectedItem ? favoriteSet.has(jobIdentity(selectedItem)) : false"
               :busy="handoffBusy"
+              :verifying="selectedItem ? verifyingIdentities.has(jobIdentity(selectedItem)) : false"
+              :matching="controller.matching"
               :is-mock="controller.isMock"
               @toggle-favorite="selectedItem && handleToggleFavorite(selectedItem)"
               @ai-analysis="handoffToAssistant('analysis')"
               @prepare-materials="handoffToAssistant('materials')"
+              @deep-verify="handleBrowserVerify"
             />
           </div>
         </div>

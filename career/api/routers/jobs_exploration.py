@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, Query
 from career.api.deps import get_job_exploration_service
 from career.api.errors import ERROR_RESPONSES
 from career.jobs.exploration_models import (
+    JobBrowserVerificationResponse,
     JobExplorationMatchRequest,
     JobExplorationSearchRequest,
     JobExplorationSearchResponse,
@@ -58,6 +59,18 @@ def list_trusted_jobs(
     service=Depends(get_job_exploration_service),
 ):
     return service.list_trusted(limit=limit)
+
+
+@router.post(
+    "/availability/browser",
+    response_model=JobBrowserVerificationResponse,
+    summary="用户主动触发单个服务端可信岗位的浏览器深度验证",
+)
+def verify_job_browser(
+    payload: JobReference,
+    service=Depends(get_job_exploration_service),
+):
+    return service.verify_job_browser(payload)
 
 
 @router.post("/match/batch", response_model=MatchBatchResponse, summary="用户确认后对可信岗位做确定性规则匹配")

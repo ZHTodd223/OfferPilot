@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -13,6 +14,7 @@ from typing import Callable, Literal
 from uuid import uuid4
 
 from career.db.models import JobSnapshot
+from career.jobs import availability
 from career.jobs.exploration_errors import (
     JobExplorationInvalidRequestError,
     JobImportConflictError,
@@ -24,12 +26,14 @@ from career.jobs.exploration_errors import (
 from career.jobs.exploration_models import (
     MATCH_CATEGORY_LABELS,
     SOURCE_LABELS,
+    JobBrowserVerificationResponse,
     JobExplorationItem,
     JobExplorationMatchRequest,
     JobExplorationSearchRequest,
     JobExplorationSearchResponse,
     JobMatchItem,
     JobReference,
+    MatchExcludedJob,
     ManualImportConfirmRequest,
     ManualImportDraftRequest,
     ManualImportExtractRequest,
@@ -46,6 +50,10 @@ from career.jobs.manual_job_models import ImportRecord
 from career.jobs.manual_job_service import ManualJobService
 from career.jobs.models import Job, JobFreshness, JobQuery, JobSearchStatus
 from career.jobs.service import JobService
+from career.jobs.validation_cache import (
+    DETECTION_METHOD_BROWSER,
+    DETECTION_METHOD_STATIC_HTTP,
+)
 from career.matching.models import CriterionKind, MatchVerdict
 from career.matching.service import MatchingService
 from career.schemas import ConfirmedResume
@@ -63,6 +71,154 @@ MAX_IMPORT_RECORDS = 50
 MAX_MATCH_BATCHES = 20
 # 手动确认岗位与已有收藏绑定的岗位不参与搜索缓存容量淘汰。
 PROTECTED_RECORD_ORIGINS = frozenset({"manual_import", "favorite"})
+
+logger = logging.getLogger(__name__)
+
+# 与助手岗位工具共用 availability 中的统一配置读取：默认 local，off 关闭，
+# online 才允许白名单网页探测，非法值统一回落 local。搜索始终只做本地规则，不因
+# online 发起外网请求。
+JOB_CHECK_ENV = availability.JOB_CHECK_ENV
+JOB_CHECK_MODES = availability.JOB_CHECK_MODES
+job_check_mode = availability.job_check_mode
+JOB_CHECK_EXCLUDED_STATES = frozenset({"closed", "expired"})
+AVAILABILITY_STATES = frozenset({"closed", "expired", "open", "suspect", "unknown"})
+AVAILABILITY_LINKS = frozenset({"missing", "unchecked", "reachable", "broken", "restricted", "error"})
+AVAILABILITY_REASONS = frozenset({
+    "source_closed", "source_open", "deadline_passed", "no_url", "unverified", "probe_error",
+    "page_closed", "http_404", "http_410", "restricted", "skipped",
+})
+
+
+def _availability_entry(raw: object) -> dict[str, str | None] | None:
+    """解读 availability.assess_jobs 的固定短码结果；不复制其判定规则。"""
+    if not isinstance(raw, dict):
+        return None
+    state = raw.get("state")
+    if state not in AVAILABILITY_STATES:
+        return None
+    reason = raw.get("reason")
+    link = raw.get("link")
+    return {
+        "state": state,
+        "reason": reason if isinstance(reason, str) and reason in AVAILABILITY_REASONS else "unverified",
+        "link": link if isinstance(link, str) and link in AVAILABILITY_LINKS else None,
+    }
+
+
+def _assess_jobs_safely(jobs: list[Job], *, day: date, online: bool) -> dict | None:
+    """调用既有 availability.assess_jobs；依赖异常时返回 None 以保留原业务。"""
+    if not jobs:
+        return {}
+    try:
+        result = availability.assess_jobs(jobs, today=day, online=online)
+    except Exception as error:
+        logger.warning(
+            "job_exploration_availability_unavailable category=%s", type(error).__name__
+        )
+        return None
+    return result if isinstance(result, dict) else None
+
+
+def _apply_availability(item: JobExplorationItem, entry: dict[str, str | None] | None) -> None:
+    if entry is None:
+        return
+    item.availability_state = entry["state"]
+    item.availability_reason = entry["reason"]
+    item.availability_link = entry["link"]
+
+
+def _effective_availability_entry(
+    job: Job, *, day: date
+) -> dict[str, str | None] | None:
+    try:
+        return _availability_entry(
+            availability.effective_availability(job, today=day)
+        )
+    except Exception as error:  # noqa: BLE001 - 读取有效状态失败时保留已有字段
+        logger.warning(
+            "job_exploration_effective_availability_failed category=%s",
+            type(error).__name__,
+        )
+        return None
+
+
+def _availability_signature(job: Job, *, day: date) -> str:
+    """轻量业务版本：模式、有效状态、原因和链接任一变化都使旧批次失效。"""
+    mode = job_check_mode()
+    if mode == "off":
+        return "off"
+    entry = _effective_availability_entry(job, day=day)
+    if entry is None:
+        return f"{mode}:unknown"
+    return f"{mode}:{entry['state']}:{entry['reason']}:{entry['link']}"
+
+
+def _browser_probe_available() -> bool:
+    try:
+        from career.jobs import browser_probe
+
+        return bool(browser_probe.playwright_available())
+    except Exception:
+        return False
+
+
+def _browser_unpinned_network_acknowledged() -> bool:
+    try:
+        from career.jobs import browser_probe
+
+        return bool(browser_probe.unpinned_network_acknowledged())
+    except Exception:
+        return False
+
+
+def _browser_verification_message(entry: dict[str, str]) -> str:
+    state = entry["state"]
+    reason = entry["reason"]
+    if state == "closed":
+        return "浏览器深度验证完成：当前证据显示该岗位已关闭。"
+    if state == "open":
+        return "当前仍有效的来源证据显示岗位开放（来源显示在招，不代表已确认可投递）。"
+    if state == "suspect":
+        return "浏览器深度验证完成：岗位链接返回 404/410，已标记为原链接异常；不会仅凭此推断停招。"
+    if state == "expired":
+        return "该岗位已超过截止日期，无需浏览器深度验证。"
+    if reason == "restricted":
+        return "浏览器深度验证完成：页面需要登录或访问受限，未能判断招聘状态。"
+    return "浏览器深度验证完成：页面可访问，但未发现明确停招信息，招聘状态仍需核实。"
+
+
+def _browser_not_updated_message(raw_entry: dict[str, str] | None) -> str:
+    """本次未执行/未获得新证据时，说明沿用了历史状态而不是伪装完成。"""
+    if raw_entry is None:
+        if not _browser_probe_available():
+            return "未安装 Playwright 可选依赖，本次未执行浏览器深度验证；已保留原有状态。"
+        if not _browser_unpinned_network_acknowledged():
+            return (
+                "浏览器实际网络出口未能固定到已校验的公网地址，默认拒绝执行；"
+                "已保留原有状态与可用缓存。请优先启用平台适配器，或由用户明确确认残余网络风险后再启用浏览器能力。"
+            )
+        return "本次未获得新的浏览器验证执行结果，已保留原有状态与可用缓存；可稍后重试。"
+    state = raw_entry["state"]
+    reason = raw_entry["reason"]
+    if state == "unknown":
+        if reason == "probe_error":
+            return "浏览器深度验证失败或结果异常，已保留原有状态与可用缓存；可稍后重试。"
+        if reason == "skipped":
+            if not _browser_probe_available():
+                return "未安装 Playwright 可选依赖，本次未执行浏览器深度验证；已保留原有状态。"
+            if not _browser_unpinned_network_acknowledged():
+                return (
+                    "浏览器实际网络出口未能固定到已校验的公网地址，默认拒绝执行；"
+                    "已沿用现有状态与可用缓存。请优先启用平台适配器，或由用户明确确认残余网络风险后再启用浏览器能力。"
+                )
+            return (
+                "本次浏览器验证未执行：未找到可用浏览器、岗位链接不在精确域名白名单内"
+                "或未满足网络限制；已沿用现有状态与可用缓存。"
+            )
+        if reason == "restricted":
+            return "页面需要登录或访问受限，本次未获得招聘状态新证据；已沿用现有状态与可用缓存。"
+        return "本次浏览器验证未获得明确招聘状态证据，已沿用现有状态与可用缓存。"
+    return "本次浏览器验证结果未替换现有业务状态，已沿用现有状态与可用缓存。"
 
 
 def _default_registry_path() -> Path:
@@ -456,6 +612,7 @@ class JobExplorationService:
         confirmed_resume_provider: Callable[[], ConfirmedResume | None] | None = None,
         registry: TrustedJobRegistry | None = None,
         snapshot_status_reader: Callable | None = None,
+        today_provider: Callable[[], date] | None = None,
     ) -> None:
         self.job_service = job_service or JobService()
         self.favorite_service = favorite_service
@@ -465,8 +622,11 @@ class JobExplorationService:
         self.confirmed_resume_provider = confirmed_resume_provider
         self.registry = registry or TrustedJobRegistry()
         self.snapshot_status_reader = snapshot_status_reader
+        self.today_provider = today_provider or date.today
         self._import_records: OrderedDict[str, ImportRecord] = OrderedDict()
-        self._match_batches: OrderedDict[str, tuple[MatchBatchResponse, dict[str, str]]] = OrderedDict()
+        self._match_batches: OrderedDict[
+            str, tuple[MatchBatchResponse, dict[str, str], dict[str, str]]
+        ] = OrderedDict()
         # 收藏仓储已写入、但可信引用摘要保存失败时的待重试绑定；不落盘，重启后需重新收藏。
         self._pending_favorite_bindings: dict[str, str] = {}
         # 手动确认已保存、但可信登记失败时的原始确认请求；用于区分原请求重试与新输入。
@@ -481,6 +641,9 @@ class JobExplorationService:
         if not isinstance(resume, ConfirmedResume):
             raise JobExplorationInvalidRequestError("尚未确认简历，请先前往「我的简历」页面确认后再使用。")
         return resume
+
+    def _today(self) -> date:
+        return self.today_provider()
 
     def _snapshot_time(self) -> str | None:
         if self.snapshot_status_reader is None:
@@ -575,6 +738,26 @@ class JobExplorationService:
         # 保持合并后的来源顺序，而不是按 source_statuses 重排。
         by_identity = {item.job.identity: item for item in items}
         ordered_items = [by_identity[job.identity] for job in unique_jobs if job.identity in by_identity]
+
+        # 搜索始终只做本地规则判定（不发起外网请求）；不覆盖来源 status 与链接字段。
+        if ordered_items and job_check_mode() != "off":
+            assessments = _assess_jobs_safely(
+                unique_jobs, day=self._today(), online=False
+            )
+            if assessments is None:
+                warnings.append("岗位招聘状态检查暂不可用，本次未核实各岗位在招情况。")
+            else:
+                for item in ordered_items:
+                    _apply_availability(
+                        item, _availability_entry(assessments.get(item.job.identity))
+                    )
+                    if job_check_mode() == availability.JOB_CHECK_ONLINE:
+                        # 不联网，只读取进程内有效在线证据，避免重新搜索时丢失已恢复状态。
+                        effective = _effective_availability_entry(
+                            item.job, day=self._today()
+                        )
+                        if effective is not None:
+                            _apply_availability(item, effective)
 
         return JobExplorationSearchResponse(
             jobs=ordered_items,
@@ -699,14 +882,137 @@ class JobExplorationService:
             raise JobExplorationInvalidRequestError("收藏服务未装配。")
         with self._favorite_lock:
             favorites = self.favorite_service.list_by_user(limit=limit)
-            return [self._favorite_item(favorite) for favorite in favorites]
+            items = [self._favorite_item(favorite) for favorite in favorites]
+        if job_check_mode() != "off":
+            for item in items:
+                if not item.trusted:
+                    continue
+                effective = _effective_availability_entry(item.job, day=self._today())
+                if effective is not None:
+                    _apply_availability(item, effective)
+        return items
 
     def list_trusted(self, limit: int = 100) -> list[JobExplorationItem]:
         """只读列出服务端已登记的可信岗位记录。"""
-        return [
+        items = [
             self.registry.to_item(record, source_status="saved")
             for record in self.registry.list_records(limit=limit)
         ]
+        if job_check_mode() != "off":
+            for item in items:
+                effective = _effective_availability_entry(item.job, day=self._today())
+                if effective is not None:
+                    _apply_availability(item, effective)
+        return items
+
+    def verify_job_browser(self, ref: JobReference) -> JobBrowserVerificationResponse:
+        """用户明确触发后的主动复检；关闭岗位优先使用实时平台/静态适配器。"""
+        if job_check_mode() != availability.JOB_CHECK_ONLINE:
+            raise JobExplorationInvalidRequestError(
+                "主动复检需要先将 OFFERPILOT_JOB_CHECK 设为 online。"
+            )
+        record = self.registry.require(ref.job_identity, ref.snapshot_hash)
+        job = record.job
+        if job.source != availability.JOB_RADAR_SOURCE or not isinstance(job.source_url, str) or not job.source_url.strip():
+            raise JobExplorationInvalidRequestError(
+                "仅带原始来源链接的 Job Radar 岗位支持主动复检。"
+            )
+        item = self.registry.to_item(record)
+        local_entry = _availability_entry(availability.evaluate_local(job, today=self._today()))
+        if local_entry is not None and local_entry["state"] == "expired":
+            _apply_availability(item, local_entry)
+            message = "该岗位已明确超过截止日期，不能通过主动复检恢复。"
+            item.source_message = message
+            return JobBrowserVerificationResponse(item=item, updated=False, message=message)
+        local_closed = local_entry is not None and local_entry["state"] == "closed"
+        if local_closed:
+            if not availability.job_platform_enabled():
+                if local_entry is not None:
+                    _apply_availability(item, local_entry)
+                message = (
+                    "已关闭岗位需要启用 OFFERPILOT_JOB_PLATFORM_ENABLED，"
+                    "由实时平台业务字段确认重新开放；当前保留原有关闭结论。"
+                )
+                item.source_message = message
+                return JobBrowserVerificationResponse(
+                    item=item, updated=False, message=message
+                )
+            # 浏览器探测器只能识别停招/失效，不能产生 OPEN。对已关闭岗位
+            # 优先走平台适配器；平台不支持时回落到通用 HTTP，仍只有明确开放
+            # 证据才能恢复。
+            detection_method = DETECTION_METHOD_STATIC_HTTP
+        else:
+            if not availability.job_browser_enabled():
+                raise JobExplorationInvalidRequestError(
+                    "浏览器深度验证未启用；请在启动后端前设置 OFFERPILOT_JOB_BROWSER_ENABLED=1。"
+                )
+            detection_method = DETECTION_METHOD_BROWSER
+
+        assessments = None
+        execution_results: dict[str, dict[str, str]] = {}
+        try:
+            assessments = availability.assess_jobs(
+                [job],
+                today=self._today(),
+                online=True,
+                detection_method=detection_method,
+                force_refresh=True,
+                execution_results=execution_results,
+            )
+        except Exception as error:  # noqa: BLE001 - 浏览器失败不能影响主业务
+            logger.warning("job_browser_verification_failed category=%s", type(error).__name__)
+        entry = _availability_entry(assessments.get(record.identity)) if isinstance(assessments, dict) else None
+        raw_entry = _availability_entry(execution_results.get(record.identity))
+        if local_closed:
+            if (
+                entry is not None
+                and entry["state"] == "open"
+                and raw_entry is not None
+                and raw_entry["state"] == "open"
+            ):
+                _apply_availability(item, entry)
+                message = "实时平台证据显示该岗位已重新开放（来源显示在招，不代表已确认可投递）。"
+                item.source_message = message
+                return JobBrowserVerificationResponse(
+                    item=item, updated=True, message=message
+                )
+            if entry is not None:
+                _apply_availability(item, entry)
+            elif local_entry is not None:
+                _apply_availability(item, local_entry)
+            if raw_entry is None:
+                message = "本次复检未执行或未获得新的执行结果，已沿用历史有效状态。"
+            elif entry is not None and entry["state"] == "open":
+                message = "本次复检未获得新的开放证据，已沿用历史有效开放状态。"
+            else:
+                message = "主动复检未获得明确开放证据，已保留原有关闭结论。"
+            item.source_message = message
+            return JobBrowserVerificationResponse(
+                item=item, updated=False, message=message
+            )
+        if entry is None:
+            if local_entry is not None:
+                _apply_availability(item, local_entry)
+            message = _browser_not_updated_message(raw_entry)
+            item.source_message = message
+            return JobBrowserVerificationResponse(item=item, updated=False, message=message)
+
+        updated = (
+            raw_entry is not None
+            and raw_entry["state"] in {"open", "closed", "suspect"}
+            and raw_entry == entry
+        )
+        if not updated:
+            _apply_availability(item, entry)
+            message = _browser_not_updated_message(raw_entry)
+            item.source_message = message
+            return JobBrowserVerificationResponse(
+                item=item, updated=False, message=message
+            )
+        _apply_availability(item, entry)
+        message = _browser_verification_message(entry)
+        item.source_message = message
+        return JobBrowserVerificationResponse(item=item, updated=True, message=message)
 
     def match_batch(self, payload: JobExplorationMatchRequest) -> MatchBatchResponse:
         """用户主动确认后对明确范围内的服务端可信岗位做确定性规则匹配与稳定排序。"""
@@ -715,14 +1021,85 @@ class JobExplorationService:
         resume = self._active_resume()
         records = [self.registry.require(ref.job_identity, ref.snapshot_hash) for ref in payload.job_refs]
         jobs = [record.job for record in records]
-        as_of = payload.as_of or date.today()
-        batch = self.matching_service.match(resume, jobs, as_of=as_of, max_candidates=len(jobs))
+        availability_day = self._today()
+        as_of = payload.as_of or availability_day
+        mode = job_check_mode()
+        excluded: list[MatchExcludedJob] = []
+        warnings: list[str] = []
+        availability_by_identity: dict[str, dict[str, str | None]] = {}
+        if mode != "off":
+            assessments = _assess_jobs_safely(
+                jobs, day=availability_day, online=(mode == "online")
+            )
+            if assessments is None:
+                warnings.append(
+                    "岗位招聘状态检查暂不可用，已按本地规则与有效缓存处理；"
+                    "未核实岗位保留匹配资格。"
+                )
+                # 依赖不可用时仍以本地/有效缓存为准，不能把明确关闭/过期岗位
+                # 放入 AI 匹配或模型解释链路。
+                assessments = {}
+                for record in records:
+                    fallback = _effective_availability_entry(
+                        record.job, day=availability_day
+                    )
+                    if fallback is not None:
+                        assessments[record.identity] = fallback
+            unverified_count = 0
+            for record in records:
+                entry = _availability_entry(assessments.get(record.identity))
+                if entry is None:
+                    unverified_count += 1
+                    entry = {"state": "unknown", "reason": "unverified", "link": None}
+                availability_by_identity[record.identity] = entry
+                if entry["state"] in JOB_CHECK_EXCLUDED_STATES:
+                    excluded.append(MatchExcludedJob(
+                        job_identity=record.identity,
+                        snapshot_hash=record.snapshot_hash,
+                        state=entry["state"],
+                        reason=entry["reason"],
+                        link=entry["link"],
+                    ))
+            if any(entry["reason"] == "probe_error" for entry in availability_by_identity.values()):
+                warnings.append("部分岗位原链接检测异常，招聘状态待核实，已保留匹配资格。")
+            if unverified_count:
+                warnings.append(
+                    f"有 {unverified_count} 个岗位没有得到有效状态判定，本次未核实，已保留匹配资格。"
+                )
+        excluded_identities = {item.job_identity for item in excluded}
+        kept_jobs = [
+            availability.job_for_effective_status(
+                record.job, availability_by_identity.get(record.identity)
+            )
+            for record in records
+            if record.identity not in excluded_identities
+        ]
+        if excluded:
+            if kept_jobs:
+                warnings.append(
+                    f"已排除 {len(excluded)} 个明确关闭或超过截止日期的岗位，未进入批量匹配。"
+                )
+            else:
+                warnings.append(
+                    f"本次请求的 {len(jobs)} 个岗位均已关闭或超过截止日期，未进入批量匹配；"
+                    "原有岗位记录、收藏与投递历史保持不变。"
+                )
+        if kept_jobs:
+            batch = self.matching_service.match(
+                resume, kept_jobs, as_of=as_of, max_candidates=len(kept_jobs)
+            )
+            raw_matches = batch.matches
+        else:
+            # 全部岗位被排除时不调用空列表匹配器，直接返回可理解的空结果。
+            raw_matches = []
         by_identity = {record.identity: record for record in records}
-        matched_at = batch.matches[0].matched_at if batch.matches else datetime.now(timezone.utc)
+        matched_at = raw_matches[0].matched_at if raw_matches else datetime.now(timezone.utc)
         matches: list[JobMatchItem] = []
-        for original_index, match in enumerate(batch.matches):
+        for original_index, match in enumerate(raw_matches):
             info = classify_match(match, resume)
             item = self.registry.to_item(by_identity[match.job.identity])
+            if match.job.identity in availability_by_identity:
+                _apply_availability(item, availability_by_identity[match.job.identity])
             item.match_category = info["category"]
             item.match_label = info["label"]
             item.risk_flags = info["risk_flags"]
@@ -759,9 +1136,17 @@ class JobExplorationService:
             counts=counts,
             matches=matches,
             job_refs=list(payload.job_refs),
+            excluded=excluded,
+            warnings=warnings,
         )
         hashes = {ref.job_identity: ref.snapshot_hash for ref in payload.job_refs}
-        self._match_batches[batch_id] = (response, hashes)
+        signatures = {
+            record.identity: _availability_signature(
+                record.job, day=availability_day
+            )
+            for record in records
+        }
+        self._match_batches[batch_id] = (response, hashes, signatures)
         while len(self._match_batches) > MAX_MATCH_BATCHES:
             self._match_batches.popitem(last=False)
         return response
@@ -770,19 +1155,33 @@ class JobExplorationService:
         found = self._match_batches.get(batch_id)
         if found is None:
             raise JobReferenceNotFoundError(f"匹配批次不存在或已过期：{batch_id}")
-        response, hashes = found
+        if len(found) == 2:
+            response, hashes = found
+            signatures: dict[str, str] = {}
+        else:
+            response, hashes, signatures = found
         current = response.model_copy(deep=True)
         reasons: list[str] = []
         active = self.confirmed_resume_provider() if self.confirmed_resume_provider else None
         if not isinstance(active, ConfirmedResume) or active.confirmed_at != response.resume_confirmed_at:
             reasons.append("当前已生效简历版本已变化，旧匹配结果已失效。")
-        if response.as_of != date.today():
+        if response.as_of != self._today():
             reasons.append("参照日期已变化，截止日期判定需重新计算。")
         for identity, digest in hashes.items():
             record = self.registry.get(identity)
             if record is None or record.snapshot_hash != digest:
                 reasons.append(f"岗位 {identity} 的快照已变化，旧匹配结果已失效。")
                 break
+            stored_signature = signatures.get(identity)
+            if stored_signature is not None:
+                current_signature = _availability_signature(
+                    record.job, day=self._today()
+                )
+                if current_signature != stored_signature:
+                    reasons.append(
+                        f"岗位 {identity} 的招聘状态已变化，旧匹配结果已失效。"
+                    )
+                    break
         if reasons:
             current.is_current = False
             current.stale_reason = " ".join(reasons)
@@ -793,6 +1192,15 @@ class JobExplorationService:
         if self.assistant_service is None:
             raise JobExplorationInvalidRequestError("助手服务未装配，无法建立可信上下文。")
         record = self.registry.require(payload.job_identity, payload.snapshot_hash)
+        if job_check_mode() != "off":
+            entry = _effective_availability_entry(
+                record.job, day=self._today()
+            )
+            if entry is not None and entry["state"] in JOB_CHECK_EXCLUDED_STATES:
+                label = "已关闭" if entry["state"] == "closed" else "已过期"
+                raise JobExplorationInvalidRequestError(
+                    f"该岗位{label}，不能建立 AI 分析或材料交接；原有记录保持不变。"
+                )
         result = self.assistant_service.set_trusted_jobs(payload.session_id, [record.job])
         # 目标绑定写入同一个 ToolSessionState（模型不可见、不可改）；工具在执行前用它校验引用。
         self.assistant_service.bind_handoff_target(

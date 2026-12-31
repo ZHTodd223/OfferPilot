@@ -3,18 +3,26 @@
 全部使用合成简历/岗位、Fake Model 或 Service；不联网、不调用真实模型，
 不重复 A1 的模型验收。只覆盖：正常生成、授权/版本/岗位阻断、未解决断言、生成异常与注册回归。
 """
+import os
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from career.agent_tools.job_tools import SESSION_CONFIG_KEY
 from career.agent_tools.material_tools import make_generate_material_tool
 from career.agent_tools.models import ToolReason, ToolStatus
 from career.agent_tools.registry import build_career_tools
 from career.agent_tools.session_state import ToolSessionStore
-from career.jobs.models import Job, RecruitType
+from career.jobs import availability
+from career.jobs.validation_cache import (
+    DETECTION_METHOD_PLATFORM,
+    make_validation_cache_key,
+)
+from career.jobs.models import Job, JobStatus, RecruitType
 from career.materials import (
     MaterialGenerationError,
+    MaterialInputError,
     MaterialRecord,
     MaterialService,
     MaterialType,
@@ -229,6 +237,99 @@ class GenerateMaterialToolTests(MaterialToolTestBase):
         self.assertNotIn("draft", missing["data"])
         self.assertEqual(fake.generate_calls, [])
         self.assertEqual(fake.confirm_calls, 0)
+
+    def test_closed_and_expired_jobs_block_before_service_and_model(self):
+        fake = RecordingMaterialService()
+        tool = make_generate_material_tool(
+            fake, store=self.store, today_provider=lambda: date(2026, 12, 30)
+        )
+        cases = (
+            ("closed", {"status": JobStatus.CLOSED}),
+            ("expired", {"deadline": date(2026, 12, 29)}),
+        )
+        for name, override in cases:
+            with self.subTest(name=name):
+                session_id = f"synthetic-material-{name}"
+                _, job, state = self.trusted_context(session_id=session_id)
+                self.assertTrue(state.grant_material_consent())
+                blocked_job = job.model_copy(update=override)
+                state.clear_jobs()
+                state.remember_jobs([blocked_job])
+                with patch.dict(
+                    os.environ,
+                    {"OFFERPILOT_JOB_CHECK": "local"},
+                    clear=False,
+                ):
+                    result = self.invoke(
+                        tool,
+                        {
+                            "identity": blocked_job.identity,
+                            "material_type": "cover_letter",
+                        },
+                        session_id=session_id,
+                    )
+                self.assertEqual(result["status"], ToolStatus.EMPTY.value)
+                self.assertEqual(
+                    result["data"]["reason"],
+                    ToolReason.JOB_UNAVAILABLE.value,
+                )
+                self.assertIn("未调用材料生成服务或模型", result["summary"])
+        self.assertEqual(fake.generate_calls, [])
+        self.assertEqual(fake.confirm_calls, 0)
+
+    def test_restored_open_from_cache_allows_material_with_derived_status(self):
+        fake = RecordingMaterialService()
+        tool = make_generate_material_tool(
+            fake, store=self.store, today_provider=lambda: date(2026, 12, 30)
+        )
+        _, job, state = self.trusted_context()
+        self.assertTrue(state.grant_material_consent())
+        closed_job = job.model_copy(update={"status": JobStatus.CLOSED})
+        state.clear_jobs()
+        state.remember_jobs([closed_job])
+        availability.clear_validation_cache()
+        self.addCleanup(availability.clear_validation_cache)
+        availability.get_validation_cache().set(
+            make_validation_cache_key(
+                closed_job, detection_method=DETECTION_METHOD_PLATFORM
+            ),
+            {"state": "open", "link": "reachable", "reason": "source_open"},
+            60,
+        )
+        with patch.dict(
+            os.environ, {"OFFERPILOT_JOB_CHECK": "online"}, clear=False
+        ):
+            self.invoke(
+                tool,
+                {
+                    "identity": closed_job.identity,
+                    "material_type": "cover_letter",
+                },
+            )
+        self.assertEqual(len(fake.generate_calls), 1)
+        self.assertEqual(
+            fake.generate_calls[0]["job"].status, JobStatus.LISTED
+        )
+
+    def test_material_service_blocks_closed_before_model(self):
+        model = FakeStructuredModel(
+            MaterialGenerationOutput(
+                blocks=[GeneratedMaterialBlock(text="不应生成")]
+            )
+        )
+        service = MaterialService(model=model)
+        job = make_job().model_copy(update={"status": JobStatus.CLOSED})
+        with patch.dict(
+            os.environ, {"OFFERPILOT_JOB_CHECK": "local"}, clear=False
+        ):
+            with self.assertRaises(MaterialInputError):
+                service.generate(
+                    make_resume(),
+                    job,
+                    MaterialType.COVER_LETTER,
+                    consented=True,
+                )
+        self.assertEqual(model.calls, [])
 
     def test_unsupported_claims_and_placeholders_are_returned_without_auto_confirmation(self):
         resume, job, state = self.trusted_context()

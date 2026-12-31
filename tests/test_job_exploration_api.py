@@ -1,6 +1,7 @@
 """P6-C4 岗位探索：真实搜索边界、可信岗位登记、规则匹配与受控助手交接回归。"""
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from datetime import date, datetime, timezone
@@ -11,6 +12,7 @@ from fastapi.testclient import TestClient
 
 from career.api.app import create_app
 from career.business_services import build_business_services
+from career.jobs import availability
 from career.jobs.exploration_models import (
     JobExplorationMatchRequest,
     JobExplorationSearchRequest,
@@ -149,18 +151,51 @@ class JobExplorationServiceTests(unittest.TestCase):
         service = self._service({"job_radar": FakeProvider("job_radar", JobSearchResult(
             source="job_radar", status=JobSearchStatus.EMPTY,
         ))})
-        with patch("career.matching.service.MatchingService.match", wraps=service.matching_service.match) as spy:
-            batch = service.match_batch(JobExplorationMatchRequest(
-                scope="search", job_refs=refs[:3], confirmed=True, as_of=date(2026, 12, 22),
-            ))
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OFFERPILOT_JOB_CHECK", None)
+            with patch("career.matching.service.MatchingService.match", wraps=service.matching_service.match) as spy:
+                batch = service.match_batch(JobExplorationMatchRequest(
+                    scope="search", job_refs=refs[:3], confirmed=True, as_of=date(2026, 12, 22),
+                ))
         spy.assert_called_once()
-        self.assertEqual([m.category for m in batch.matches], ["condition_match", "needs_review", "hard_mismatch"])
+        self.assertEqual([m.category for m in batch.matches], ["condition_match", "needs_review"])
         self.assertEqual(batch.counts["condition_match"], 1)
         self.assertEqual(batch.counts["needs_review"], 1)
-        self.assertEqual(batch.counts["hard_mismatch"], 1)
+        self.assertEqual(batch.counts["hard_mismatch"], 0)
         self.assertEqual(batch.counts["unmatched"], 0)
+        self.assertEqual(len(batch.excluded), 1)
+        self.assertEqual(batch.excluded[0].job_identity, hard.identity)
+        self.assertEqual(batch.excluded[0].state, "closed")
+        self.assertEqual(batch.excluded[0].reason, "source_closed")
+        self.assertTrue(any("已排除 1 个" in warning for warning in batch.warnings))
         # 未匹配岗位仍留在列表中，由前端按 category=unmatched 展示。
         self.assertTrue(batch.is_current)
+
+    def test_off_mode_keeps_closed_job_hard_mismatch_classification(self):
+        matched = make_job(source_job_id="ok", deadline=date(2099, 1, 1))
+        review = make_job(source_job_id="review", degree_min="本科")
+        hard = make_job(source_job_id="hard", status=JobStatus.CLOSED)
+        jobs = [matched, review, hard]
+        self.registry.record_jobs(
+            jobs, origin="search", source_label="Job Radar", snapshot_kind="historical_snapshot",
+        )
+        refs = [JobReference(job_identity=j.identity, snapshot_hash=job_snapshot_hash(j)) for j in jobs]
+        service = self._service({"job_radar": FakeProvider("job_radar", JobSearchResult(
+            source="job_radar", status=JobSearchStatus.EMPTY,
+        ))})
+        with patch.dict(os.environ, {"OFFERPILOT_JOB_CHECK": "off"}, clear=False):
+            batch = service.match_batch(JobExplorationMatchRequest(
+                scope="search", job_refs=refs, confirmed=True, as_of=date(2026, 12, 22),
+            ))
+        self.assertEqual(
+            [m.category for m in batch.matches],
+            ["condition_match", "needs_review", "hard_mismatch"],
+        )
+        self.assertEqual(batch.counts["hard_mismatch"], 1)
+        self.assertEqual(batch.excluded, [])
+        self.assertEqual(batch.warnings, [])
+        for match in batch.matches:
+            self.assertIsNone(match.item.availability_state)
 
     def test_match_invalidation_on_resume_and_snapshot_change(self):
         job = make_job(source_job_id="change", deadline=date(2099, 1, 1))
@@ -311,6 +346,59 @@ class JobExplorationApiTests(unittest.TestCase):
             "snapshot_hash": "0" * 64,
         })
         self.assertEqual(forged.status_code, 404)
+
+    def test_browser_verification_endpoint_accepts_only_trusted_reference(self):
+        job = make_job(
+            source_job_id="browser-api-1",
+            source_url="https://final.example.invalid/jobs/browser-api-1",
+            deadline=date(2099, 1, 1),
+        )
+        item = self.registry.record_jobs(
+            [job], origin="search", source_label="Job Radar", snapshot_kind="historical_snapshot",
+        )[0]
+        payload = {"job_identity": job.identity, "snapshot_hash": item.snapshot_hash}
+        closed = {"state": "closed", "link": "reachable", "reason": "page_closed"}
+
+        def fake_assess(jobs, **kwargs):
+            execution = kwargs.get("execution_results")
+            if execution is not None:
+                execution[job.identity] = dict(closed)
+            return {job.identity: dict(closed)}
+
+        with patch.dict(os.environ, {
+            "OFFERPILOT_JOB_CHECK": "online",
+            "OFFERPILOT_JOB_BROWSER_ENABLED": "1",
+        }, clear=False):
+            with patch.object(availability, "assess_jobs", side_effect=fake_assess):
+                ok = self.client.post("/api/jobs/availability/browser", json=payload)
+                extra_url = self.client.post(
+                    "/api/jobs/availability/browser",
+                    json={**payload, "source_url": "https://evil.example/arbitrary"},
+                )
+                stale = self.client.post(
+                    "/api/jobs/availability/browser",
+                    json={**payload, "snapshot_hash": "0" * 64},
+                )
+                missing = self.client.post(
+                    "/api/jobs/availability/browser",
+                    json={"job_identity": "job_radar:missing", "snapshot_hash": item.snapshot_hash},
+                )
+        self.assertEqual(ok.status_code, 200)
+        body = ok.json()
+        self.assertTrue(body["updated"])
+        self.assertEqual(body["item"]["availability_state"], "closed")
+        self.assertEqual(body["item"]["job"]["source_url"], job.source_url)
+        self.assertEqual(extra_url.status_code, 422)
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(missing.status_code, 404)
+        with patch.dict(os.environ, {
+            "OFFERPILOT_JOB_CHECK": "online",
+            "OFFERPILOT_JOB_BROWSER_ENABLED": "0",
+        }, clear=False):
+            disabled = self.client.post("/api/jobs/availability/browser", json=payload)
+        self.assertEqual(disabled.status_code, 400)
+        self.assertEqual(disabled.json()["detail"]["code"], "job_exploration_invalid_request")
+        self.assertIn("OFFERPILOT_JOB_BROWSER_ENABLED", disabled.json()["detail"]["message"])
 
 
 if __name__ == "__main__":

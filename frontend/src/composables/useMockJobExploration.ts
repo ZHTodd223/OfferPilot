@@ -7,6 +7,7 @@ import type {
   JobItem,
   JobQueryState,
   JobSearchResponse,
+  JobBrowserVerificationResponse,
   ManualDraftPayload,
   ManualImportRecord,
   MatchBatchResponse,
@@ -193,6 +194,11 @@ export function useMockJobExploration(): JobExplorationController {
     return batchId === "mock-batch" ? { ...mockMatchBatch("search", MOCK_JOBS), is_current: true } : null;
   }
 
+  async function verifyJobBrowser(_item: JobItem): Promise<JobBrowserVerificationResponse | null> {
+    error.value = "Mock 模式不执行真实浏览器深度验证。";
+    return null;
+  }
+
   async function handoffToAssistant(sessionId: string, item: JobItem): Promise<TrustedJobHandoffResponse | null> {
     notice.value = `Mock 模式：已模拟绑定可信岗位 ${item.job.title}（不写真实助手上下文）。`;
     return {
@@ -222,6 +228,7 @@ export function useMockJobExploration(): JobExplorationController {
     toggleFavorite,
     favoriteIdentities: () => new Set(favorites.value),
     matchBatch,
+    verifyJobBrowser,
     validateMatchBatch,
     prepareImport,
     extractImport,

@@ -31,6 +31,7 @@ function mockItem(
   description: string,
   requirements: string,
   extra: Partial<Job> = {},
+  availability: Pick<JobItem, "availability_state" | "availability_reason" | "availability_link"> = {},
 ): JobItem {
   const job: Job = {
     source,
@@ -69,6 +70,7 @@ function mockItem(
     match_label: "尚未匹配",
     trusted: true,
     risk_flags: [],
+    ...availability,
   };
 }
 
@@ -77,7 +79,8 @@ export const MOCK_JOBS: JobItem[] = [
     ["Java", "Spring Boot", "MySQL"],
     "参与业务功能开发、接口设计及相关技术研究，与团队协作完成项目交付。",
     "熟悉 Java、Spring Boot、MySQL，具备良好的沟通与学习能力。",
-    { deadline: "2099-01-01" }),
+    { deadline: "2026-01-01", status: "expired" },
+    { availability_state: "expired", availability_reason: "deadline_passed", availability_link: "unchecked" }),
   mockItem("m2", "job_radar", "AI Agent 开发实习生", "远山智能", ["杭州", "上海"], "250-350 元/天",
     ["Python", "LangChain", "RAG"],
     "参与 Agent 应用编排与知识库检索能力开发。",
@@ -87,22 +90,26 @@ export const MOCK_JOBS: JobItem[] = [
     ["Java", "MyBatis", "Redis"],
     "参与后台服务开发与数据接口维护。",
     "掌握 Java、MyBatis、Redis 基础。",
-    { deadline: "2099-01-01" }),
+    { deadline: "2099-01-01", source_url: null, detail_url: "https://example.invalid/offerdao/jobs/m3" },
+    { availability_state: "unknown", availability_reason: "no_url", availability_link: "missing" }),
   mockItem("m4", "job_radar", "后端研发实习生", "青禾数字", ["深圳"], "250-400 元/天",
     ["Java", "Kafka", "Spring Boot"],
     "参与高并发后端服务研发。",
     "熟悉 Java、Kafka、Spring Boot。",
-    { deadline: "2099-01-01" }),
+    { deadline: "2099-01-01" },
+    { availability_state: "suspect", availability_reason: "http_404", availability_link: "broken" }),
   mockItem("m5", "offerdao", "Java 开发实习生", "启明软件", ["成都"], "180-220 元/天",
     ["Java", "MySQL"],
     "参与业务系统后端模块开发。",
     "仅限 2027 届，熟悉 Java、MySQL。",
-    { grad_year: 2027, status: "closed" }),
+    { grad_year: 2027, status: "closed" },
+    { availability_state: "closed", availability_reason: "source_closed", availability_link: "unchecked" }),
   mockItem("m6", "job_radar", "软件研发实习生", "智川科技", ["绵阳"], "150-220 元/天",
     ["Java", "Git"],
     "参与软件功能研发与测试。",
     "了解 Java、Git。",
-    { degree_min: "硕士" }),
+    { degree_min: "硕士" },
+    { availability_state: "unknown", availability_reason: "unverified", availability_link: "reachable" }),
   mockItem("m7", "offerdao", "AI 应用开发实习生", "启航智能", ["广州"], "200-350 元/天",
     ["Python", "FastAPI"],
     "参与 AI 应用后端接口与模型集成。",
@@ -197,7 +204,25 @@ function mockCriteria(item: JobItem): CriterionResult[] {
 }
 
 export function mockMatchBatch(scope: ResultTab, items: JobItem[]): MatchBatchResponse {
-  const matches: JobMatchItem[] = items.map((item, index) => {
+  const excluded = items
+    .filter((item) => item.availability_state === "closed" || item.availability_state === "expired")
+    .map((item) => ({
+      job_identity: `${item.job.source}:${item.job.source_job_id}`,
+      snapshot_hash: item.snapshot_hash,
+      state: item.availability_state as "closed" | "expired",
+      reason: item.availability_reason ?? "unverified",
+      link: item.availability_link ?? null,
+    }));
+  const keptItems = items.filter((item) => item.availability_state !== "closed" && item.availability_state !== "expired");
+  const warnings: string[] = [];
+  if (excluded.length) {
+    warnings.push(
+      keptItems.length
+        ? `已排除 ${excluded.length} 个明确关闭或超过截止日期的岗位，未进入批量匹配。`
+        : `本次请求的 ${items.length} 个岗位均已关闭或超过截止日期，未进入批量匹配；原有岗位记录、收藏与投递历史保持不变。`,
+    );
+  }
+  const matches: JobMatchItem[] = keptItems.map((item, index) => {
     const criteria = mockCriteria(item);
     const hardPass = !criteria.some((criterion) => criterion.verdict === "fail");
     const cityMismatch = MOCK_RESUME.target_cities.length > 0
@@ -244,6 +269,8 @@ export function mockMatchBatch(scope: ResultTab, items: JobItem[]): MatchBatchRe
     counts,
     matches,
     job_refs: items.map((item) => ({ job_identity: `${item.job.source}:${item.job.source_job_id}`, snapshot_hash: item.snapshot_hash })),
+    excluded,
+    warnings,
     is_current: true,
     stale_reason: null,
   };

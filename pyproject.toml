@@ -21,3 +21,6 @@ dependencies = [
     "python-multipart>=0.0.20,<1",
     "openpyxl>=3.1,<4",
 ]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.50,<2"]

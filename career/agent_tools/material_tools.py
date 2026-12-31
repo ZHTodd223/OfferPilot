@@ -13,12 +13,16 @@
    绝不调用 ``confirm``；返回内容如实包含草稿、facts、placeholder_hints 与全部
    ``unsupported_claims``，不隐藏、不改写 A1 的事实校验结果。
 """
+from datetime import date
+from typing import Callable
+
 from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 
 from career.agent_tools.job_tools import SESSION_CONFIG_KEY, handoff_target_failure
 from career.agent_tools.models import ToolReason, ToolResult
 from career.agent_tools.session_state import DEFAULT_SESSION_STORE, ToolSessionStore
+from career.jobs import availability
 from career.materials import (
     MaterialConsentRequired,
     MaterialError,
@@ -80,6 +84,7 @@ def make_generate_material_tool(
     service: MaterialService,
     *,
     store: ToolSessionStore = DEFAULT_SESSION_STORE,
+    today_provider: Callable[[], date] = date.today,
 ):
     """绑定注入的 ``MaterialService``（或测试替身），生成草稿工具。
 
@@ -166,9 +171,36 @@ def make_generate_material_tool(
                 data={"job_identity": job_identity},
             ).as_dict()
 
+        availability_entry = None
+        if availability.job_check_mode() != availability.JOB_CHECK_OFF:
+            entry = availability.effective_availability(
+                job, today=today_provider()
+            )
+            availability_entry = entry
+            if entry["state"] in {"closed", "expired"}:
+                label = "已关闭" if entry["state"] == "closed" else "已过期"
+                message = (
+                    f"该岗位{label}，未调用材料生成服务或模型；"
+                    "原有记录保持不变。"
+                )
+                return ToolResult.empty(
+                    message,
+                    data={
+                        "job_identity": job.identity,
+                        "availability": dict(entry),
+                        "reason": ToolReason.JOB_UNAVAILABLE.value,
+                    },
+                    message=message,
+                ).as_dict()
+
         try:
             record = service.generate(
-                resume, job, parsed_type, consented=True
+                resume,
+                availability.job_for_effective_status(
+                    job, availability_entry
+                ),
+                parsed_type,
+                consented=True,
             )
         except MaterialConsentRequired:
             return ToolResult.denied(

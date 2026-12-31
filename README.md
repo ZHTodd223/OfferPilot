@@ -95,6 +95,43 @@ npm run dev
 
 项目面向单人本机使用，没有多用户登录隔离，请只监听 `127.0.0.1`。接入外部模型后，授权处理的内容可能会发往你配置的服务。不要公开 `.env`、`.runtime/`、真实简历或邮件。
 
+### 岗位有效性验证（可选）
+
+岗位状态检测默认只运行本地规则（`local`），不发起任何联网请求。需要联网时，在**启动后端的同一个终端**设置进程环境变量；这些 `OFFERPILOT_*` 变量不从设置页或 `.env` 读取。
+
+```powershell
+# 1) 默认：只按来源状态与截止日期做本地判断
+$env:OFFERPILOT_JOB_CHECK = "local"
+
+# 2) 联网：静态 HTTP + 平台适配器（北森 / Hotjob），仅访问精确域名白名单
+$env:OFFERPILOT_JOB_CHECK = "online"
+$env:OFFERPILOT_JOB_HOSTS_FILE = "configs/job_hosts.txt"
+$env:OFFERPILOT_JOB_PLATFORM_ENABLED = "1"
+
+# 3) 可选：允许在岗位详情里由用户主动触发浏览器深度验证
+uv sync --extra browser --locked
+# 二选一：安装 Playwright Chromium，或直接复用本机 Edge/Chromium（也可用
+# OFFERPILOT_BROWSER_EXECUTABLE 指定本机浏览器可执行文件）
+uv run playwright install chromium
+$env:OFFERPILOT_JOB_BROWSER_ENABLED = "1"
+# 浏览器子资源目前只做公网 DNS 预检查、未固定实际出站 IP；默认拒绝执行。
+# 只有用户明确接受这一残余风险后才设置：
+$env:OFFERPILOT_JOB_BROWSER_UNPINNED_NETWORK_ACK = "1"
+
+uv run uvicorn career.api.app:app --host 127.0.0.1 --port 8000
+```
+
+| 变量 | 默认 | 作用 |
+| --- | --- | --- |
+| `OFFERPILOT_JOB_CHECK` | `local` | `off` 恢复原有岗位逻辑；`local` 只做本地判断；`online` 才允许联网检测 |
+| `OFFERPILOT_JOB_HOSTS` | 空 | 逗号分隔的精确主机名（例如 `5i5j.zhiye.com,wecruit.hotjob.cn`），不支持通配符 |
+| `OFFERPILOT_JOB_HOSTS_FILE` | 空 | 每行一个精确主机名的文件，可用 `configs/job_hosts.txt`（来自真实快照 TOP 50，不自动信任数据库 URL） |
+| `OFFERPILOT_JOB_PLATFORM_ENABLED` | 关闭 | 启用北森 / Hotjob 公开接口适配器；不支持的链接自动回落通用 HTTP（仍需白名单） |
+| `OFFERPILOT_JOB_BROWSER_ENABLED` | 关闭 | 启用岗位详情中的“浏览器深度验证”；未安装 Playwright 时主应用仍可正常运行，验证提示未执行 |
+| `OFFERPILOT_JOB_BROWSER_UNPINNED_NETWORK_ACK` | 关闭 | 浏览器子资源未固定实际公网 IP，默认拒绝执行；仅明确确认该残余风险后设为 1，关闭岗位恢复优先使用平台适配器 |
+
+联网普通批次最多探测 6 个 Job Radar 岗位，平台与静态探测共享 2 秒总预算；浏览器只在用户点击后单独执行（8 秒预算），不会进入普通同步匹配。OfferDao 与手动导入岗位保留各自的独立策略，不会因没有原始链接被过滤。`online` 模式下，未超过截止日期且带合格原始链接的 `CLOSED` 岗位可通过平台实时证据复检恢复；静态 HTTP 200、页面可访问或浏览器可打开不能单独恢复。关闭/过期岗位会在服务端匹配、AI 分析和材料生成入口统一阻断；恢复为 OPEN 后会按有效缓存进入后续业务，不修改原始快照。更完整的配置、缓存与回退说明见[岗位状态检测说明](docs/job-check-day.md)。
+
 ## 开发与测试
 
 前端使用 Vue 3、TypeScript 和 Vite，后端使用 FastAPI。AI 助手通过 SSE 返回消息，模拟投递审批和日程规划使用 LangGraph 保存流程进度。

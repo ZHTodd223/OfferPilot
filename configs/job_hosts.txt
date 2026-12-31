@@ -1,0 +1,62 @@
+# OfferPilot 精确岗位域名白名单（按 Job Radar 真实快照未关闭未过期岗位数整理）
+# 仅作为显式配置使用，不会自动信任数据库中的任意 URL。
+# 用法：设置 OFFERPILOT_JOB_HOSTS_FILE 指向本文件（或复制后自行增删）。
+# 只接受精确 DNS 主机名；不支持通配符、协议、路径、端口、IP 或 localhost。
+# 启用联网验证还需 OFFERPILOT_JOB_CHECK=online；如需平台适配器再开启 OFFERPILOT_JOB_PLATFORM_ENABLED=1。
+# 本清单来自历史快照统计，不代表这些主机当前均可访问或均已适配平台接口。
+
+# P1：TOP 1–10（精确主机，按快照岗位数排序）
+wecruit.hotjob.cn
+5i5j.zhiye.com
+laiyifen.zhiye.com
+jobs.bytedance.com
+chery1.zhiye.com
+heytea.zhiye.com
+yumccrewtas.zhiye.com
+xdf.zhiye.com
+zhaopin.xdf.cn
+careersite.tupu360.com
+
+# P2：TOP 11–20
+asiacom.zhiye.com
+zhaopin.meituan.com
+starbucks.zhiye.com
+www.shixiseng.com
+ccccltd.zhiye.com
+cxmt.zhiye.com
+picc.zhiye.com
+picc1.zhiye.com
+kunlunxin.zhiye.com
+dreame.zhiye.com
+
+# P3：TOP 21–50
+hilton.zhiye.com
+careers.tencent.com
+zhaopin.gwm.cn
+genomics.zhiye.com
+norincogroupzhaopin.zhiye.com
+jobtaikang.zhiye.com
+faw-zhaopin.hotjob.cn
+dzwy.zhiye.com
+cnnc.zhiye.com
+yuhongzp.zhiye.com
+cntaiping.zhiye.com
+cntp.zhiye.com
+capitaland.zhiye.com
+genertec.zhiye.com
+innoventbio.zhiye.com
+campus.zhiye.com
+sunwodacampus.zhiye.com
+cyys.zhiye.com
+koithe.zhiye.com
+cttq.zhiye.com
+campus-talent.alibaba.com
+mainto.zhiye.com
+leapmotor1.zhiye.com
+jobs.sanofi.cn
+hspharm.zhiye.com
+uniqlo.zhiye.com
+sinochem.hotjob.cn
+chinalife.zhiye.com
+gotion.zhiye.com
+transsion.zhiye.com

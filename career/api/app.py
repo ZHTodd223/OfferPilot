@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -88,6 +89,14 @@ def create_app(
             await assistant_service.shutdown()
             # 邮件仓储由日程模块统一持有并关闭；应用关闭不重复创建或关闭同一连接。
             workspace_service.mail.close()
+            # 仅当浏览器探测模块曾被加载时释放其浏览器实例、事件循环与空闲计时器。
+            browser_module = sys.modules.get("career.jobs.browser_probe")
+            shutdown_browser = getattr(browser_module, "shutdown_browser_probe", None)
+            if callable(shutdown_browser):
+                try:
+                    shutdown_browser()
+                except Exception:
+                    pass
 
     app = FastAPI(
         title="CareerFlow API",
