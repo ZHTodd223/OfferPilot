@@ -1,0 +1,1216 @@
+{
+  "cases": [
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "closed_phrase",
+        "closed_hits": [
+          "当前职位已停止招聘",
+          "职位已停止招聘",
+          "已停止招聘",
+          "停止招聘"
+        ],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 130
+      },
+      "domain": "5i5j.zhiye.com",
+      "layer": "closed_record",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C001",
+      "verdict": "漏判",
+      "verdict_group": "漏判"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "closed_phrase",
+        "closed_hits": [
+          "当前职位已停止招聘",
+          "职位已停止招聘",
+          "已停止招聘",
+          "停止招聘"
+        ],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 139
+      },
+      "domain": "starbucks.zhiye.com",
+      "layer": "closed_record",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C002",
+      "verdict": "漏判",
+      "verdict_group": "漏判"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "closed_phrase",
+        "closed_hits": [
+          "当前职位已停止招聘",
+          "职位已停止招聘",
+          "已停止招聘",
+          "停止招聘"
+        ],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 131
+      },
+      "domain": "laiyifen.zhiye.com",
+      "layer": "closed_record",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C003",
+      "verdict": "漏判",
+      "verdict_group": "漏判"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "closed_phrase",
+        "closed_hits": [
+          "当前职位已停止招聘",
+          "职位已停止招聘",
+          "已停止招聘",
+          "停止招聘"
+        ],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 149
+      },
+      "domain": "heytea.zhiye.com",
+      "layer": "closed_record",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C004",
+      "verdict": "漏判",
+      "verdict_group": "漏判"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责",
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 977
+      },
+      "domain": "hilton.zhiye.com",
+      "layer": "closed_record",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C005",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责",
+          "任职要求"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 646
+      },
+      "domain": "wecruit.hotjob.cn",
+      "layer": "closed_record",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C006",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "target_absent_or_other",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 107
+      },
+      "domain": "zhaopin.gwm.cn",
+      "layer": "closed_record",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C007",
+      "verdict": "无法确认",
+      "verdict_group": "无法确认"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责",
+          "任职要求"
+        ],
+        "recommend_hits": [
+          "相似职位"
+        ],
+        "target_title_in_text": true,
+        "text_len": 636
+      },
+      "domain": "faw-zhaopin.hotjob.cn",
+      "layer": "closed_record",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C008",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "closed_phrase",
+        "closed_hits": [
+          "该职位已下线",
+          "职位已下线",
+          "已下线"
+        ],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "投递"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 275
+      },
+      "domain": "jobs.bytedance.com",
+      "layer": "closed_record",
+      "program": {
+        "failure": "timeout",
+        "http_status": null,
+        "outcome_kind": null,
+        "result": {
+          "link": "error",
+          "reason": "probe_error",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C009",
+      "verdict": "漏判",
+      "verdict_group": "漏判"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即申请",
+          "投递",
+          "岗位职责"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 1166
+      },
+      "domain": "zhaopin.meituan.com",
+      "layer": "closed_record",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C010",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "browser_unreachable",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 0
+      },
+      "domain": "careers.tencent.com",
+      "layer": "closed_record",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C011",
+      "verdict": "无法确认",
+      "verdict_group": "无法确认"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "page_not_found",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [
+          "很抱歉，我们无法找到您要查找的内容"
+        ],
+        "open_hits": [
+          "apply"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 2233
+      },
+      "domain": "jobs.sanofi.cn",
+      "layer": "closed_record",
+      "program": {
+        "failure": "timeout",
+        "http_status": null,
+        "outcome_kind": null,
+        "result": {
+          "link": "error",
+          "reason": "probe_error",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C012",
+      "verdict": "漏判",
+      "verdict_group": "漏判"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "browser_unreachable",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 0
+      },
+      "domain": "www.shixiseng.com",
+      "layer": "closed_record",
+      "program": {
+        "failure": "timeout",
+        "http_status": null,
+        "outcome_kind": null,
+        "result": {
+          "link": "error",
+          "reason": "probe_error",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C013",
+      "verdict": "无法确认",
+      "verdict_group": "无法确认"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责",
+          "任职要求",
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 524
+      },
+      "domain": "zhaopin.xdf.cn",
+      "layer": "closed_record",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "C014",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责",
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 411
+      },
+      "domain": "5i5j.zhiye.com",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L001",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责",
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 1457
+      },
+      "domain": "starbucks.zhiye.com",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L009",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责",
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 1017
+      },
+      "domain": "laiyifen.zhiye.com",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L017",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责",
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 1044
+      },
+      "domain": "heytea.zhiye.com",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L025",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责",
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 761
+      },
+      "domain": "hilton.zhiye.com",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L033",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "closed_phrase",
+        "closed_hits": [
+          "该职位已下线",
+          "职位已下线",
+          "已下线"
+        ],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 107
+      },
+      "domain": "careersite.tupu360.com",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L041",
+      "verdict": "漏判",
+      "verdict_group": "漏判"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 331
+      },
+      "domain": "wecruit.hotjob.cn",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L049",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "target_absent_or_other",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 107
+      },
+      "domain": "zhaopin.gwm.cn",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L057",
+      "verdict": "无法确认",
+      "verdict_group": "无法确认"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责",
+          "任职要求"
+        ],
+        "recommend_hits": [
+          "相似职位"
+        ],
+        "target_title_in_text": true,
+        "text_len": 892
+      },
+      "domain": "faw-zhaopin.hotjob.cn",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L065",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "投递",
+          "职位描述"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 1208
+      },
+      "domain": "jobs.bytedance.com",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "too_large",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L073",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "投递",
+          "职位描述"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 1765
+      },
+      "domain": "jobs.bytedance.com",
+      "layer": "listed",
+      "program": {
+        "failure": "timeout",
+        "http_status": null,
+        "outcome_kind": null,
+        "result": {
+          "link": "error",
+          "reason": "probe_error",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L075",
+      "verdict": "无法确认（程序超时/错误，浏览器可正常打开）",
+      "verdict_group": "无法确认"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即申请",
+          "投递",
+          "岗位职责",
+          "任职要求"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 1031
+      },
+      "domain": "zhaopin.meituan.com",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L081",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "browser_unreachable",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 0
+      },
+      "domain": "careers.tencent.com",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L089",
+      "verdict": "无法确认",
+      "verdict_group": "无法确认"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即申请",
+          "apply"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 14871
+      },
+      "domain": "jobs.sanofi.cn",
+      "layer": "listed",
+      "program": {
+        "failure": "timeout",
+        "http_status": null,
+        "outcome_kind": null,
+        "result": {
+          "link": "error",
+          "reason": "probe_error",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L097",
+      "verdict": "无法确认（程序超时/错误，浏览器可正常打开）",
+      "verdict_group": "无法确认"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即申请",
+          "apply"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 8523
+      },
+      "domain": "jobs.sanofi.cn",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L098",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "page_not_found",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [
+          "很抱歉，我们无法找到您要查找的内容"
+        ],
+        "open_hits": [
+          "apply"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 2233
+      },
+      "domain": "jobs.sanofi.cn",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 404,
+        "outcome_kind": "http_404",
+        "result": {
+          "link": "broken",
+          "reason": "http_404",
+          "state": "suspect"
+        }
+      },
+      "sample_id": "L103",
+      "verdict": "确认正确",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即申请",
+          "apply"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 9485
+      },
+      "domain": "jobs.sanofi.cn",
+      "layer": "listed",
+      "program": {
+        "failure": "timeout",
+        "http_status": 200,
+        "outcome_kind": "error",
+        "result": {
+          "link": "error",
+          "reason": "probe_error",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L104",
+      "verdict": "无法确认（程序超时/错误，浏览器可正常打开）",
+      "verdict_group": "无法确认"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "target_absent_or_other",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 0
+      },
+      "domain": "campus.cec.com.cn",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L105",
+      "verdict": "无法确认",
+      "verdict_group": "无法确认"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "browser_unreachable",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 0
+      },
+      "domain": "www.shixiseng.com",
+      "layer": "listed",
+      "program": {
+        "failure": "timeout",
+        "http_status": null,
+        "outcome_kind": null,
+        "result": {
+          "link": "error",
+          "reason": "probe_error",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L113",
+      "verdict": "无法确认",
+      "verdict_group": "无法确认"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "browser_unreachable",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [],
+        "recommend_hits": [],
+        "target_title_in_text": false,
+        "text_len": 0
+      },
+      "domain": "www.shixiseng.com",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "too_large",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L114",
+      "verdict": "无法确认",
+      "verdict_group": "无法确认"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责",
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 441
+      },
+      "domain": "zhaopin.xdf.cn",
+      "layer": "listed",
+      "program": {
+        "failure": "ok",
+        "http_status": 200,
+        "outcome_kind": "page",
+        "result": {
+          "link": "reachable",
+          "reason": "unverified",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L121",
+      "verdict": "确认正确（保守未识别，无误排除）",
+      "verdict_group": "确认正确"
+    },
+    {
+      "browser": {
+        "browser_error_hits": [],
+        "category": "normal_detail_open",
+        "closed_hits": [],
+        "login_hits": [],
+        "not_found_hits": [],
+        "open_hits": [
+          "立即投递",
+          "投递",
+          "工作职责",
+          "职位详情"
+        ],
+        "recommend_hits": [],
+        "target_title_in_text": true,
+        "text_len": 452
+      },
+      "domain": "zhaopin.xdf.cn",
+      "layer": "listed",
+      "program": {
+        "failure": "read_error",
+        "http_status": 502,
+        "outcome_kind": "error",
+        "result": {
+          "link": "error",
+          "reason": "probe_error",
+          "state": "unknown"
+        }
+      },
+      "sample_id": "L127",
+      "verdict": "无法确认（程序超时/错误，浏览器可正常打开）",
+      "verdict_group": "无法确认"
+    }
+  ],
+  "summary": {
+    "browser_categories": {
+      "browser_unreachable": 5,
+      "closed_phrase": 6,
+      "normal_detail_open": 20,
+      "page_not_found": 2,
+      "target_absent_or_other": 3
+    },
+    "confirmed_sample_ids": [
+      "C005",
+      "C006",
+      "C008",
+      "C010",
+      "C014",
+      "L001",
+      "L009",
+      "L017",
+      "L025",
+      "L033",
+      "L049",
+      "L065",
+      "L073",
+      "L081",
+      "L098",
+      "L103",
+      "L121"
+    ],
+    "details": {
+      "无法确认": 8,
+      "无法确认（程序超时/错误，浏览器可正常打开）": 4,
+      "漏判": 7,
+      "确认正确": 1,
+      "确认正确（保守未识别，无误排除）": 16
+    },
+    "false_positive_sample_ids": [],
+    "groups": {
+      "无法确认": 12,
+      "漏判": 7,
+      "确认正确": 17
+    },
+    "missed_sample_ids": [
+      "C001",
+      "C002",
+      "C003",
+      "C004",
+      "C009",
+      "C012",
+      "L041"
+    ],
+    "total": 36,
+    "unconfirmed_sample_ids": [
+      "C007",
+      "C011",
+      "C013",
+      "L057",
+      "L075",
+      "L089",
+      "L097",
+      "L104",
+      "L105",
+      "L113",
+      "L114",
+      "L127"
+    ]
+  }
+}
